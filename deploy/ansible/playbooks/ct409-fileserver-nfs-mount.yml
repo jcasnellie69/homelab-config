@@ -1,0 +1,121 @@
+---
+# D120526 | CHG-CT409-NFS-SRV-001 | mount fileserver /srv NFS on alpha, bind into CT409 for VS Code Remote-SSH workspace | JC | alpha+ct409
+#
+# Why on alpha and not inside CT409: CT409 is unprivileged, and NFS mounts from
+# inside it already failed ("mount.nfs: not installed setuid", see
+# artifacts/hc/2026-05-28-opnsense-readiness.md). The host mounts NFS and the
+# CT gets a bind mount point (pct set -mpN).
+#
+# Usage (from CT409, deploy/ansible):
+#   ansible-playbook playbooks/ct409-fileserver-nfs-mount.yml
+#   ansible-playbook playbooks/ct409-fileserver-nfs-mount.yml -e fileserver_export=/srv/repos
+# A second run should report changed=0.
+- name: Mount fileserver /srv NFS export on alpha and bind it into CT409
+  hosts: alpha
+  gather_facts: false
+  vars:
+    fileserver_ip: 192.168.4.60
+    fileserver_export: /srv
+    nfs_fstype: nfs4
+    nfs_opts: rw,hard,noatime,_netdev,x-systemd.automount
+    host_mount: /mnt/fileserver/srv
+    ct_mount: /mnt/fileserver/srv
+    ctid: 409
+    ct_conf: "/etc/pve/lxc/{{ ctid }}.conf"
+
+  tasks:
+    - name: Fix one backup timestamp for this run (D<MMDDYY>T<HHMM>)
+      ansible.builtin.set_fact:
+        backup_stamp: "{{ lookup('ansible.builtin.pipe', 'date +D%m%d%yT%H%M') }}"
+
+    - name: Install NFS client on alpha
+      ansible.builtin.apt:
+        name: nfs-common
+        state: present
+
+    - name: List exports offered by the fileserver
+      ansible.builtin.command: "showmount -e {{ fileserver_ip }}"
+      register: showmount
+      changed_when: false
+
+    - name: Show exports
+      ansible.builtin.debug:
+        var: showmount.stdout_lines
+
+    - name: Require the requested export to be offered
+      ansible.builtin.assert:
+        that:
+          - showmount.stdout_lines[1:] | map('split') | map('first') | select('equalto', fileserver_export) | list | length > 0
+        fail_msg: >-
+          {{ fileserver_ip }} does not export {{ fileserver_export }}.
+          Re-run with -e fileserver_export=<one of the paths listed above>.
+
+    - name: Read current fstab
+      ansible.builtin.slurp:
+        src: /etc/fstab
+      register: fstab_raw
+
+    - name: Back up fstab before changing it (standing order)
+      ansible.builtin.copy:
+        src: /etc/fstab
+        dest: "/etc/fstab.{{ backup_stamp }}"
+        remote_src: true
+        mode: preserve
+      when: (host_mount ~ ' ') not in (fstab_raw.content | b64decode)
+
+    - name: Mount the NFS export on alpha (persistent)
+      ansible.posix.mount:
+        src: "{{ fileserver_ip }}:{{ fileserver_export }}"
+        path: "{{ host_mount }}"
+        fstype: "{{ nfs_fstype }}"
+        opts: "{{ nfs_opts }}"
+        state: mounted
+
+    - name: Read CT config
+      ansible.builtin.slurp:
+        src: "{{ ct_conf }}"
+      register: ct_conf_raw
+
+    - name: Work out existing mount points
+      ansible.builtin.set_fact:
+        ct_conf_text: "{{ ct_conf_raw.content | b64decode }}"
+        ct_mp_indexes: "{{ (ct_conf_raw.content | b64decode).split('\n') | select('match', '^mp\\d+:') | map('regex_replace', '^mp(\\d+):.*$', '\\1') | map('int') | list }}"
+
+    - name: Decide whether the bind mount is already configured
+      ansible.builtin.set_fact:
+        ct_bind_present: "{{ ct_conf_text is search('^mp\\d+: ' ~ (host_mount | regex_escape) ~ ',mp=' ~ (ct_mount | regex_escape) ~ '(,|$)', multiline=True) }}"
+        ct_next_mp: "{{ range(0, 256) | difference(ct_mp_indexes) | first }}"
+
+    - name: Back up CT config before changing it (standing order)
+      ansible.builtin.copy:
+        src: "{{ ct_conf }}"
+        dest: "/root/{{ ctid }}.conf.{{ backup_stamp }}"
+        remote_src: true
+        mode: "0640"
+      when: not ct_bind_present
+
+    - name: Add bind mount point to CT
+      ansible.builtin.command: "pct set {{ ctid }} -mp{{ ct_next_mp }} {{ host_mount }},mp={{ ct_mount }}"
+      when: not ct_bind_present
+      changed_when: true
+
+    - name: Check the mount is visible inside the CT
+      ansible.builtin.command: "pct exec {{ ctid }} -- findmnt -n {{ ct_mount }}"
+      register: ct_findmnt
+      changed_when: false
+      failed_when: false
+
+    # No automatic reboot: this playbook normally runs FROM CT409, so rebooting
+    # it would kill the run (and briefly stop Semaphore). PVE hotplugs bind
+    # mounts on a running CT; if it did not, reboot by hand from alpha.
+    - name: Report when a reboot is still needed
+      ansible.builtin.debug:
+        msg: >-
+          {{ ct_mount }} is configured on CT {{ ctid }} but not mounted yet.
+          From alpha run: pct reboot {{ ctid }}  (briefly stops Semaphore)
+      when: ct_findmnt.rc != 0
+
+    - name: Show CT mount
+      ansible.builtin.debug:
+        var: ct_findmnt.stdout
+      when: ct_findmnt.rc == 0
