@@ -53,10 +53,11 @@ touch /mnt/fileserver/srv/.ct409-write-test && rm /mnt/fileserver/srv/.ct409-wri
 ```
 Second playbook run: expect `changed=0`.
 
-## VS Code / laptop (Remote Tunnels)
-- On CT409, start a tunnel: run `code tunnel` once to sign in, then
-  `code tunnel service install` so it comes back after reboots.
-- On the laptop, VS Code > Remote Explorer > Tunnels > connect to the CT409 tunnel.
+## VS Code Insiders / laptop (Remote Tunnels)
+- On CT409, install the VS Code **Insiders** CLI (the tunnel must match the laptop's
+  Insiders build). Run `code-insiders tunnel` once to sign in, then
+  `code-insiders tunnel service install` so it comes back after reboots.
+- On the laptop, VS Code Insiders: install the Remote - Tunnels extension, then Remote Explorer > Tunnels > connect to the CT409 tunnel.
   This needs no SSH config and no mapped drive.
 - Open `/mnt/repos/homelab-config/homelab.code-workspace`. Its folders: the
   fileserver NFS mount (folder name carries the warning), homelab-config, and

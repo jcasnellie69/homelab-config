@@ -1,5 +1,5 @@
 // D120526 | CHG-CT409-NFS-SRV-001 | single VS Code workspace on CT409: repos + fileserver NFS + Docker VM109 | JC | ct409
-// Open on CT409 through a VS Code Remote Tunnel (code tunnel on CT409), then
+// Open on CT409 through a VS Code Insiders Remote Tunnel (code-insiders tunnel on CT409), then
 // File > Open Workspace from File... > /mnt/repos/homelab-config/homelab.code-workspace
 // Docker VM 109 shows in the Containers view via the "vm109" docker context
 // (docker context create vm109 --docker "host=ssh://root@192.168.4.76").
@@ -22,5 +22,13 @@
     // Repos are edited from Windows too; keep LF so the share does not churn CRLF.
     "files.eol": "\n",
     "docker.environment": { "DOCKER_CONTEXT": "vm109" }
+  },
+  // Clean Insiders install: VS Code offers these when the workspace opens.
+  "extensions": {
+    "recommendations": [
+      "ms-vscode.remote-server",
+      "ms-azuretools.vscode-docker",
+      "redhat.ansible"
+    ]
   }
 }
