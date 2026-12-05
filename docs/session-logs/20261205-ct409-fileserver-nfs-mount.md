@@ -20,8 +20,17 @@ connects over SSH to CT409.
   - It takes timestamped backups of `/etc/fstab` and `/etc/pve/lxc/409.conf`
     before changing either.
   - It is idempotent and never reboots CT409 itself.
-- Unprivileged uid mapping: CT root is uid 100000 on the share. The export has to
-  allow writes for that uid, or writes from CT409 fail with permission denied.
+- Same pattern as the earlier CT106 fix (docs/mcp-filesystem-swimlane.md): host
+  mount plus a bind mount point. Inside the unprivileged CT, root maps to host uid
+  100000, so a read-write mount still gives permission denied.
+  - Proven fix: a POSIX ACL `u:100000:rwX` (plus a default ACL), not a chown.
+    Chowning to 100000 broke ownership for everything else, which is what happened
+    the first time.
+  - For NFS the ACL goes on the fileserver, where the files physically live:
+    `setfacl -R -m u:100000:rwX,d:u:100000:rwX /srv/<share>`.
+  - The playbook can do this itself with `-e fileserver_acl_grant=true`, but only
+    once Ansible can SSH to .60. It also runs a write test from inside CT409 and
+    prints this command if the test fails.
 
 ## Run
 ```

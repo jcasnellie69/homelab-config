@@ -1,10 +1,20 @@
 ---
 # D120526 | CHG-CT409-NFS-SRV-001 | mount fileserver /srv NFS on alpha, bind into CT409 for VS Code Remote-SSH workspace | JC | alpha+ct409
+# D120526 | CHG-CT409-NFS-SRV-001 | add u:100000 ACL grant (prior CT106 fix) and CT write test | JC | alpha+ct409+fileserver
 #
 # Why on alpha and not inside CT409: CT409 is unprivileged, and NFS mounts from
 # inside it already failed ("mount.nfs: not installed setuid", see
 # artifacts/hc/2026-05-28-opnsense-readiness.md). The host mounts NFS and the
-# CT gets a bind mount point (pct set -mpN).
+# CT gets a bind mount point (pct set -mpN). Same pattern already proven for
+# CT106 (docs/mcp-filesystem-swimlane.md).
+#
+# Write permission: CT root is host uid 100000. The proven fix is a POSIX ACL
+# granting u:100000 rwx, NOT a chown (chowning to 100000 breaks ownership for
+# everything else on the share). For NFS the ACL must be set where the files
+# physically live, i.e. on the fileserver, so that step is delegated there and
+# is opt-in (-e fileserver_acl_grant=true) because alpha/CT409 have no SSH to
+# 192.168.4.60 today. Alternative: set it by hand on the fileserver:
+#   setfacl -R -m u:100000:rwX,d:u:100000:rwX /srv/<share>
 #
 # Usage (from CT409, deploy/ansible):
 #   ansible-playbook playbooks/ct409-fileserver-nfs-mount.yml
@@ -21,6 +31,10 @@
     host_mount: /mnt/fileserver/srv
     ct_mount: /mnt/fileserver/srv
     ctid: 409
+    ct_uid_offset: 100000
+    fileserver_acl_grant: false
+    # Path on the fileserver that backs fileserver_export.
+    fileserver_acl_path: "{{ fileserver_export }}"
     ct_conf: "/etc/pve/lxc/{{ ctid }}.conf"
 
   tasks:
@@ -71,6 +85,19 @@
         opts: "{{ nfs_opts }}"
         state: mounted
 
+    - name: Grant CT root (host uid {{ ct_uid_offset }}) rwX on the share via ACL, on the fileserver (opt-in)
+      ansible.posix.acl:
+        path: "{{ fileserver_acl_path }}"
+        entity: "{{ ct_uid_offset }}"
+        etype: user
+        permissions: rwX
+        default: "{{ item }}"
+        recursive: true
+        state: present
+      loop: [false, true]
+      delegate_to: "{{ fileserver_ip }}"
+      when: fileserver_acl_grant | bool
+
     - name: Read CT config
       ansible.builtin.slurp:
         src: "{{ ct_conf }}"
@@ -118,4 +145,22 @@
     - name: Show CT mount
       ansible.builtin.debug:
         var: ct_findmnt.stdout
+      when: ct_findmnt.rc == 0
+
+    - name: Write test from inside the CT
+      ansible.builtin.command: >-
+        pct exec {{ ctid }} -- sh -c
+        'f={{ ct_mount }}/.ct{{ ctid }}-write-test; touch "$f" && rm "$f" && echo RW-OK'
+      register: ct_write
+      changed_when: false
+      failed_when: false
+      when: ct_findmnt.rc == 0
+
+    - name: Report write test
+      ansible.builtin.debug:
+        msg: >-
+          {{ 'RW-OK from CT ' ~ ctid if (ct_write.stdout | default('')) is search('RW-OK')
+             else 'CT ' ~ ctid ~ ' cannot write (uid ' ~ ct_uid_offset ~ ' mapping). On the fileserver run:'
+                  ~ ' setfacl -R -m u:' ~ ct_uid_offset ~ ':rwX,d:u:' ~ ct_uid_offset ~ ':rwX ' ~ fileserver_acl_path
+                  ~ '  (or re-run with -e fileserver_acl_grant=true). Do not chown.' }}
       when: ct_findmnt.rc == 0
