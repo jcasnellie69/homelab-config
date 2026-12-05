@@ -3,6 +3,7 @@
 #-------------------------------------------------------------------------------
 # DATE       | CHGID   | REASON
 # 2025-12-10 | CR-0021 | Create documentation index for observability files.
+# D120526 | CHG-CT409-NFS-SRV-001 | add CT409 fileserver NFS mount entry | JC | docs
 # USER: JC  | TARGET: Homelab Documentation
 #-------------------------------------------------------------------------------
 
@@ -47,6 +48,11 @@ for the Proxmox VE + LXC infrastructure.
    Documents the alpha/QEMU guest-agent workflow for auditing Docker VM 109,
    Scrypted plugin health, container state, disk usage, and evidence artifacts.
    - File: runbooks/docker-vm-health-check.md
+
+8. CT409 Fileserver NFS Mount
+   Mounts the fileserver /srv NFS export on alpha and binds it into CT409 so a
+   single VS Code Remote-SSH workspace reaches the repos and Docker VM 109.
+   - File: session-logs/20261205-ct409-fileserver-nfs-mount.md
 
 ---
 
