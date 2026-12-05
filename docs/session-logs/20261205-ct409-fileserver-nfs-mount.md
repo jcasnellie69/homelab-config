@@ -53,13 +53,25 @@ touch /mnt/fileserver/srv/.ct409-write-test && rm /mnt/fileserver/srv/.ct409-wri
 ```
 Second playbook run: expect `changed=0`.
 
-## VS Code / laptop
-- `~/.ssh/config`: `Host ct409` → `HostName 192.168.4.52`, `User root`.
-- Remote-SSH to ct409. Add `/mnt/fileserver/srv/...` and `/mnt/repos` to the workspace.
+## VS Code / laptop (Remote Tunnels)
+- On CT409, start a tunnel: run `code tunnel` once to sign in, then
+  `code tunnel service install` so it comes back after reboots.
+- On the laptop, VS Code > Remote Explorer > Tunnels > connect to the CT409 tunnel.
+  This needs no SSH config and no mapped drive.
+- Open `/mnt/repos/homelab-config/homelab.code-workspace`. Its folders: the
+  fileserver NFS mount (folder name carries the warning), homelab-config, and
+  network-inventory. It also sets LF line endings.
 - Docker on VM 109 in the same window: on CT409 run
-  `docker context create vm109 --docker "host=ssh://root@192.168.4.76"` and
-  `docker context use vm109`. The CT409 → VM109 key already works.
+  `docker context create vm109 --docker "host=ssh://root@192.168.4.76"`. The
+  workspace setting `DOCKER_CONTEXT=vm109` points the Containers view at it. The
+  CT409 → VM109 key already works.
 - Drop the old drive letter mapped to 192.168.4.60.
+
+## Reminder callouts
+- PVE UI: CT409 Notes on the Summary page get a ⚠ block, appended by the playbook
+  without replacing existing notes.
+- alpha `/etc/fstab`: a `# CHG-CT409-NFS-SRV-001 ...` comment above the NFS line.
+- VS Code: the workspace folder name for the NFS mount carries the warning.
 
 ## Status
 Playbook committed and syntax-checked, with the detection logic unit-tested offline.

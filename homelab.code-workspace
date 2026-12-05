@@ -1,0 +1,26 @@
+// D120526 | CHG-CT409-NFS-SRV-001 | single VS Code workspace on CT409: repos + fileserver NFS + Docker VM109 | JC | ct409
+// Open on CT409 through a VS Code Remote Tunnel (code tunnel on CT409), then
+// File > Open Workspace from File... > /mnt/repos/homelab-config/homelab.code-workspace
+// Docker VM 109 shows in the Containers view via the "vm109" docker context
+// (docker context create vm109 --docker "host=ssh://root@192.168.4.76").
+{
+  "folders": [
+    {
+      "name": "⚠ FILESERVER NFS 192.168.4.60:/srv (alpha bind mount, ACL u:100000, DO NOT chown)",
+      "path": "/mnt/fileserver/srv"
+    },
+    {
+      "name": "homelab-config (CT409 writable checkout)",
+      "path": "/mnt/repos/homelab-config"
+    },
+    {
+      "name": "network-inventory (CT409)",
+      "path": "/mnt/repos/network-inventory"
+    }
+  ],
+  "settings": {
+    // Repos are edited from Windows too; keep LF so the share does not churn CRLF.
+    "files.eol": "\n",
+    "docker.environment": { "DOCKER_CONTEXT": "vm109" }
+  }
+}

@@ -1,6 +1,7 @@
 ---
 # D120526 | CHG-CT409-NFS-SRV-001 | mount fileserver /srv NFS on alpha, bind into CT409 for VS Code Remote-SSH workspace | JC | alpha+ct409
 # D120526 | CHG-CT409-NFS-SRV-001 | add u:100000 ACL grant (prior CT106 fix) and CT write test | JC | alpha+ct409+fileserver
+# D120526 | CHG-CT409-NFS-SRV-001 | add reminder callouts: fstab comment on alpha, CT409 Notes in PVE UI | JC | alpha+ct409
 #
 # Why on alpha and not inside CT409: CT409 is unprivileged, and NFS mounts from
 # inside it already failed ("mount.nfs: not installed setuid", see
@@ -32,6 +33,17 @@
     ct_mount: /mnt/fileserver/srv
     ctid: 409
     ct_uid_offset: 100000
+    pve_node: alpha
+    callout_marker: "CHG-CT409-NFS-SRV-001"
+    fstab_callout: >-
+      # {{ callout_marker }}: {{ host_mount }} is NFS {{ fileserver_ip }}:{{ fileserver_export }},
+      bind-mounted into CT{{ ctid }}. Write access = ACL u:{{ ct_uid_offset }} on the fileserver, DO NOT chown.
+      Managed by deploy/ansible/playbooks/ct409-fileserver-nfs-mount.yml
+    ct_notes_callout: |-
+      ### ⚠ {{ callout_marker }} – fileserver NFS mount
+      - `{{ ct_mount }}` = NFS `{{ fileserver_ip }}:{{ fileserver_export }}`, mounted on **{{ pve_node }}** (fstab) and bound in as an `mpN` mount point
+      - Unprivileged CT: root = host uid {{ ct_uid_offset }}. Write access is an **ACL on the fileserver** (`setfacl -R -m u:{{ ct_uid_offset }}:rwX,d:u:{{ ct_uid_offset }}:rwX`). **Do not chown.**
+      - Managed by `deploy/ansible/playbooks/ct409-fileserver-nfs-mount.yml`
     fileserver_acl_grant: false
     # Path on the fileserver that backs fileserver_export.
     fileserver_acl_path: "{{ fileserver_export }}"
@@ -75,7 +87,9 @@
         dest: "/etc/fstab.{{ backup_stamp }}"
         remote_src: true
         mode: preserve
-      when: (host_mount ~ ' ') not in (fstab_raw.content | b64decode)
+      when: >-
+        (host_mount ~ ' ') not in (fstab_raw.content | b64decode)
+        or callout_marker not in (fstab_raw.content | b64decode)
 
     - name: Mount the NFS export on alpha (persistent)
       ansible.posix.mount:
@@ -84,6 +98,12 @@
         fstype: "{{ nfs_fstype }}"
         opts: "{{ nfs_opts }}"
         state: mounted
+
+    - name: Reminder comment above the fstab entry
+      ansible.builtin.lineinfile:
+        path: /etc/fstab
+        line: "{{ fstab_callout }}"
+        insertbefore: "^{{ (fileserver_ip ~ ':' ~ fileserver_export) | regex_escape }}\\s+{{ host_mount | regex_escape }}\\s"
 
     - name: Grant CT root (host uid {{ ct_uid_offset }}) rwX on the share via ACL, on the fileserver (opt-in)
       ansible.posix.acl:
@@ -108,10 +128,16 @@
         ct_conf_text: "{{ ct_conf_raw.content | b64decode }}"
         ct_mp_indexes: "{{ (ct_conf_raw.content | b64decode).split('\n') | select('match', '^mp\\d+:') | map('regex_replace', '^mp(\\d+):.*$', '\\1') | map('int') | list }}"
 
-    - name: Decide whether the bind mount is already configured
+    - name: Read CT Notes (description) as decoded text
+      ansible.builtin.command: "pvesh get /nodes/{{ pve_node }}/lxc/{{ ctid }}/config --output-format json"
+      register: ct_api_conf
+      changed_when: false
+
+    - name: Decide whether the bind mount and Notes callout are already configured
       ansible.builtin.set_fact:
         ct_bind_present: "{{ ct_conf_text is search('^mp\\d+: ' ~ (host_mount | regex_escape) ~ ',mp=' ~ (ct_mount | regex_escape) ~ '(,|$)', multiline=True) }}"
         ct_next_mp: "{{ range(0, 256) | difference(ct_mp_indexes) | first }}"
+        ct_description: "{{ (ct_api_conf.stdout | from_json).description | default('') }}"
 
     - name: Back up CT config before changing it (standing order)
       ansible.builtin.copy:
@@ -119,11 +145,22 @@
         dest: "/root/{{ ctid }}.conf.{{ backup_stamp }}"
         remote_src: true
         mode: "0640"
-      when: not ct_bind_present
+      when: not ct_bind_present or callout_marker not in ct_description
 
     - name: Add bind mount point to CT
       ansible.builtin.command: "pct set {{ ctid }} -mp{{ ct_next_mp }} {{ host_mount }},mp={{ ct_mount }}"
       when: not ct_bind_present
+      changed_when: true
+
+    - name: Append reminder callout to CT Notes (shown on the PVE Summary page)
+      ansible.builtin.command:
+        argv:
+          - pct
+          - set
+          - "{{ ctid }}"
+          - --description
+          - "{{ ct_notes_callout if ct_description | length == 0 else (ct_description ~ '\n\n' ~ ct_notes_callout) }}"
+      when: callout_marker not in ct_description
       changed_when: true
 
     - name: Check the mount is visible inside the CT
