@@ -45,6 +45,7 @@ def selftest(cat):
         (("mariadb.service", "exit-code", "/bin/sh: cannot create /run/mysqld/x: Permission denied", False), "permission-denied-runtime-dir"),
         (("semaphore.service", "exit-code", "dial tcp 127.0.0.1:3306: connect: connection refused", False), "dependency-down"),
         (("nginx.service", "start-limit-hit", "", False), "start-limit-hit"),
+        (("foo.service", "exit-code", "foo.service: Start request repeated too quickly.", False), "start-limit-hit"),
         (("mnt-fileserver-artifacts.mount", "timeout", "Mounting timed out. Terminating.", False), "nfs-mount-timeout"),
         (("nginx.service", "exit-code", "bind() failed", False), "transient-exit"),
         (("apt-daily.service", "exit-code", "E: something", False), "unmatched"),

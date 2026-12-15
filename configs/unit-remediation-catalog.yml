@@ -42,6 +42,14 @@ signatures:
     match:
       result: start-limit-hit
 
+  # systemd >= 25x keeps Result=exit-code when auto-restart trips the start
+  # limit; the journal line is the only evidence (found in the CT 103 live test).
+  - id: start-limit-hit
+    action: reset_and_restart
+    why: unit tripped StartLimitBurst during auto-restart; clear and try once more
+    match:
+      journal_regex: "Start request repeated too quickly"
+
   - id: permission-denied-runtime-dir
     action: tmpfiles_and_restart
     why: runtime directory missing or wrong owner; re-run tmpfiles
