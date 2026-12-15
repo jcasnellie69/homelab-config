@@ -1,0 +1,24 @@
+---
+# D121526 | CHG-FLEET-UNIT-HEALTH-001 | trust Semaphore's fleet-remediation key on SSH targets | JC | alpha + vm109
+#
+# Semaphore (CT 409, user semaphore) reaches containers through alpha
+# (proxmox_pct_remote) and VMs over SSH. Its key is accepted only from
+# CT 409's address. Remove with -e trust_state=absent.
+# Note: CT 409 gets its address by DHCP (tag 192.168.4.52); if it moves,
+# Semaphore jobs fail loudly until this is re-run with the new address.
+
+- name: Trust Semaphore fleet-remediation key
+  hosts: pve_host:vm_ssh
+  gather_facts: false
+  vars:
+    trust_state: present
+    semaphore_source_ip: 192.168.4.52
+    pubkey: "{{ lookup('ansible.builtin.file', '/etc/semaphore/keys/fleet-remediation.pub') }}"
+  tasks:
+    - name: Authorized key restricted to CT 409
+      ansible.posix.authorized_key:
+        user: root
+        key: "{{ pubkey }}"
+        key_options: 'from="{{ semaphore_source_ip }}"'
+        state: "{{ trust_state }}"
+        comment: "semaphore-fleet-remediation CHG-FLEET-UNIT-HEALTH-001"

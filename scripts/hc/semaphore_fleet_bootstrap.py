@@ -79,6 +79,18 @@ def find(items, name, key="name"):
     return next((i for i in items or [] if i.get(key) == name), None)
 
 
+def ensure(api, path, name, body):
+    """Find by name, else create; re-read after create (some v2.9 POSTs return 204)."""
+    got = find(api.call("GET", path), name)
+    if got:
+        return got, False
+    created = api.call("POST", path, body)
+    got = created if created and "id" in created else find(api.call("GET", path), name)
+    if not got:
+        raise SystemExit(f"could not create {name} at {path}")
+    return got, True
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--url", default="http://127.0.0.1:3000")
@@ -119,9 +131,8 @@ def main():
         report["notify token"] = "created"
 
     # ---- project ----
-    proj = find(bot.call("GET", "/api/projects"), a.project)
-    if not proj:
-        proj = bot.call("POST", "/api/projects", {"name": a.project, "alert": False})
+    proj, made = ensure(bot, "/api/projects", a.project, {"name": a.project, "alert": False})
+    if made:
         report["project"] = "created"
     pid = proj["id"]
     P = f"/api/project/{pid}"
@@ -133,9 +144,8 @@ def main():
         report["notify user"] = "added as task_runner"
 
     # ---- keys ----
-    keys = bot.call("GET", f"{P}/keys")
-    none_key = find(keys, "none") or bot.call("POST", f"{P}/keys", {"name": "none", "type": "none", "project_id": pid})
-    ssh_key = find(keys, "fleet-remediation-ssh") or bot.call("POST", f"{P}/keys", {
+    none_key, _ = ensure(bot, f"{P}/keys", "none", {"name": "none", "type": "none", "project_id": pid})
+    ssh_key, _ = ensure(bot, f"{P}/keys", "fleet-remediation-ssh", {
         "name": "fleet-remediation-ssh", "type": "ssh", "project_id": pid,
         "ssh": {"login": "root", "private_key": open(KEY).read()}})
 
@@ -144,13 +154,13 @@ def main():
     body = {"name": "homelab-config", "project_id": pid, "git_url": a.git_url,
             "git_branch": a.git_branch, "ssh_key_id": none_key["id"]}
     if not repo:
-        repo = bot.call("POST", f"{P}/repositories", body)
+        repo, _ = ensure(bot, f"{P}/repositories", "homelab-config", body)
     elif repo.get("git_branch") != a.git_branch or repo.get("git_url") != a.git_url:
         bot.call("PUT", f"{P}/repositories/{repo['id']}", dict(body, id=repo["id"]))
         report["repository"] = f"repointed to {a.git_branch}"
 
     # ---- inventory ----
-    inv = find(bot.call("GET", f"{P}/inventory"), "pve-guests") or bot.call("POST", f"{P}/inventory", {
+    inv, _ = ensure(bot, f"{P}/inventory", "pve-guests", {
         "name": "pve-guests", "project_id": pid, "type": "file",
         "inventory": "deploy/ansible/inventory/pve-guests.yml", "ssh_key_id": ssh_key["id"]})
 
@@ -158,7 +168,7 @@ def main():
     env_vars = {"ANSIBLE_CONFIG": "deploy/ansible/ansible.cfg", "ANSIBLE_HOST_KEY_CHECKING": "False",
                 "ANSIBLE_LOCAL_TEMP": "/tmp/ansible-local-semaphore", "ANSIBLE_LOG_PATH": "/tmp/ansible-semaphore.log",
                 "HOME": "/tmp/semaphore-home"}
-    env = find(bot.call("GET", f"{P}/environment"), "fleet-defaults") or bot.call("POST", f"{P}/environment", {
+    env, _ = ensure(bot, f"{P}/environment", "fleet-defaults", {
         "name": "fleet-defaults", "project_id": pid, "json": "{}", "env": json.dumps(env_vars)})
 
     # ---- templates + schedules ----
@@ -172,19 +182,17 @@ def main():
         "fleet-unit-health": ("deploy/ansible/playbooks/fleet-unit-health.yml", None,
                               "Manual: converge known fleet unit anomalies"),
     }
-    have = bot.call("GET", f"{P}/templates")
     ids = {}
     for name, (playbook, cron, desc) in templates.items():
-        t = find(have, name)
-        if not t:
-            t = bot.call("POST", f"{P}/templates", {
-                "project_id": pid, "name": name, "playbook": playbook, "description": desc, "app": "ansible",
-                "inventory_id": inv["id"], "repository_id": repo["id"], "environment_id": env["id"],
-                "allow_override_args_in_task": False, "type": ""})
+        t, made = ensure(bot, f"{P}/templates", name, {
+            "project_id": pid, "name": name, "playbook": playbook, "description": desc, "app": "ansible",
+            "inventory_id": inv["id"], "repository_id": repo["id"], "environment_id": env["id"],
+            "allow_override_args_in_task": False, "type": ""})
+        if made:
             report[f"template {name}"] = "created"
         ids[name] = t["id"]
         if cron:
-            sched = [s for s in (bot.call("GET", f"{P}/schedules") or []) if s.get("template_id") == t["id"]]
+            sched = bot.call("GET", f"{P}/templates/{t['id']}/schedules") or []
             if not sched:
                 bot.call("POST", f"{P}/schedules", {"project_id": pid, "template_id": t["id"],
                                                     "cron_format": cron, "name": f"{name} schedule", "active": True})
