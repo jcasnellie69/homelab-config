@@ -166,7 +166,7 @@ def main():
 
     # ---- environment ----
     env_vars = {"ANSIBLE_CONFIG": "deploy/ansible/ansible.cfg", "ANSIBLE_HOST_KEY_CHECKING": "False",
-                "ANSIBLE_LOCAL_TEMP": "/tmp/ansible-local-semaphore", "ANSIBLE_LOG_PATH": "/tmp/ansible-semaphore.log",
+                "ANSIBLE_LOCAL_TEMP": "/tmp/ansible-local-semaphore", "ANSIBLE_REMOTE_TEMP": "~/.ansible/tmp", "ANSIBLE_LOG_PATH": "/tmp/ansible-semaphore.log",
                 "HOME": "/var/lib/semaphore-fleet"}
     env, _ = ensure(bot, f"{P}/environment", "fleet-defaults", {
         "name": "fleet-defaults", "project_id": pid, "json": "{}", "env": json.dumps(env_vars)})
