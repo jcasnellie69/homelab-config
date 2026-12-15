@@ -167,7 +167,7 @@ def main():
     # ---- environment ----
     env_vars = {"ANSIBLE_CONFIG": "deploy/ansible/ansible.cfg", "ANSIBLE_HOST_KEY_CHECKING": "False",
                 "ANSIBLE_LOCAL_TEMP": "/tmp/ansible-local-semaphore", "ANSIBLE_LOG_PATH": "/tmp/ansible-semaphore.log",
-                "HOME": "/tmp/semaphore-home"}
+                "HOME": "/var/lib/semaphore-fleet"}
     env, _ = ensure(bot, f"{P}/environment", "fleet-defaults", {
         "name": "fleet-defaults", "project_id": pid, "json": "{}", "env": json.dumps(env_vars)})
 
@@ -185,7 +185,7 @@ def main():
     ids = {}
     for name, (playbook, cron, desc) in templates.items():
         t, made = ensure(bot, f"{P}/templates", name, {
-            "project_id": pid, "name": name, "playbook": playbook, "description": desc, "app": "ansible",
+            "project_id": pid, "name": name, "playbook": playbook, "description": desc, "app": "",
             "inventory_id": inv["id"], "repository_id": repo["id"], "environment_id": env["id"],
             "allow_override_args_in_task": False, "type": ""})
         if made:
