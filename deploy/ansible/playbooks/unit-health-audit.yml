@@ -1,5 +1,6 @@
 ---
 # D121526 | CHG-FLEET-UNIT-HEALTH-001 | read-only fleet unit-health audit -> atomic JSON artifact | JC | alpha + all guests
+# D121526T0845 | CHG-FLEET-UNIT-HEALTH-001 | add disk/inode usage + thin-pool checks (CT 409 filled its 28G rootfs) | JC | alpha + all guests
 #
 # Scheduled hourly as a Semaphore template (fleet-remediation / unit-health-audit).
 # Read-only on every target. Writes /srv/artifacts/hc/unit-health-latest.json
@@ -12,6 +13,11 @@
 #   unmapped_owners    core system paths (/etc,/usr,/var,/run + children) with no owner (UID-shift)
 #   ct_priv_mismatch   alpha: CT privilege flag vs host-side owner of its /etc
 #   bind_unmounted     alpha: CT bind-mount sources under /mnt/fileserver not on NFS
+#   disk_full          local filesystems at >= disk_threshold_pct (space or inodes) on host + every guest
+#                      (a reachable host returning no disk data also counts: the check must not go blind)
+#   thinpool_full      alpha: LVM thin pools at >= disk_threshold_pct (data or metadata)
+#
+# Threshold: -e disk_threshold_pct=N (default 85).
 
 - name: Per-guest checks
   hosts: pve_host:pve_guests
@@ -41,6 +47,25 @@
       ansible.builtin.set_fact:
         audit_nouser: "{{ gc.stdout | trim | int(default=-1) }}"
 
+    # Local filesystems only (-l drops NFS, so the fileserver is checked once,
+    # on VM 101 itself); pseudo filesystems excluded.
+    - name: Disk and inode usage
+      ansible.builtin.include_tasks: tasks/guest_cmd.yml
+      vars:
+        gc_cmd: >-
+          df -l -x tmpfs -x devtmpfs -x squashfs -x overlay -x efivarfs --output=target,pcent,ipcent 2>/dev/null
+          | tail -n +2 | awk '{gsub("%","",$2); gsub("%","",$3); print $1 "\t" $2 "\t" $3}'
+
+    - name: Keep disk usage
+      ansible.builtin.set_fact:
+        audit_disk: >-
+          {%- set ns = namespace(l=[]) -%}
+          {%- for line in gc.stdout.split('\n') if line.split('\t') | length == 3 -%}
+          {%- set f = line.split('\t') -%}
+          {%- set ns.l = ns.l + [{'mount': f[0], 'pct': f[1] | int(0), 'ipct': f[2] | int(0)}] -%}
+          {%- endfor -%}
+          {{- ns.l -}}
+
 - name: Host-side container checks
   hosts: alpha
   gather_facts: false
@@ -50,7 +75,12 @@
         set -o pipefail
         python3 - <<'PY'
         import json, os, re, subprocess
-        out = {"ct_priv_mismatch": [], "bind_unmounted": []}
+        out = {"ct_priv_mismatch": [], "bind_unmounted": [], "thinpools": []}
+        lv = subprocess.run(["lvs", "--reportformat", "json", "-o", "vg_name,lv_name,data_percent,metadata_percent",
+                             "-S", "segtype=thin-pool"], capture_output=True, text=True).stdout
+        for r in (json.loads(lv)["report"][0]["lv"] if lv.strip() else []):
+            out["thinpools"].append({"pool": f'{r["vg_name"]}/{r["lv_name"]}',
+                                     "data_pct": float(r["data_percent"] or 0), "meta_pct": float(r["metadata_percent"] or 0)})
         for line in subprocess.run(["pct", "list"], capture_output=True, text=True).stdout.splitlines()[1:]:
             f = line.split()
             vmid, status = f[0], f[1]
@@ -87,6 +117,7 @@
   gather_facts: false
   vars:
     out_dir: /srv/artifacts/hc
+    threshold: "{{ disk_threshold_pct | default(85) | int }}"
     audited: "{{ groups['pve_host'] + groups['pve_guests'] }}"
   tasks:
     - name: Collect per-host results
@@ -96,7 +127,11 @@
                'class': hostvars[item].pve_guest_class | default('?'),
                'reachable': hostvars[item].audit_reachable | default(false),
                'failed_units': hostvars[item].audit_failed | default(['<unreachable>']),
-               'unmapped_owners': hostvars[item].audit_nouser | default(-1)}}) }}
+               'unmapped_owners': hostvars[item].audit_nouser | default(-1),
+               'disk': hostvars[item].audit_disk | default([]),
+               'disk_full': (hostvars[item].audit_disk | default([]) | selectattr('pct', '>=', threshold | int) | list)
+                            + (hostvars[item].audit_disk | default([]) | selectattr('ipct', '>=', threshold | int)
+                               | rejectattr('pct', '>=', threshold | int) | list)}}) }}
       loop: "{{ audited }}"
 
     - name: Build report
@@ -107,6 +142,12 @@
           hosts: "{{ report_hosts }}"
           ct_priv_mismatch: "{{ hostvars['alpha'].audit_host.ct_priv_mismatch | default([]) }}"
           bind_unmounted: "{{ hostvars['alpha'].audit_host.bind_unmounted | default([]) }}"
+          disk_threshold_pct: "{{ threshold | int }}"
+          thinpools: "{{ hostvars['alpha'].audit_host.thinpools | default([]) }}"
+          thinpool_full: >-
+            {{ (hostvars['alpha'].audit_host.thinpools | default([]) | selectattr('data_pct', '>=', threshold | float) | list)
+               + (hostvars['alpha'].audit_host.thinpools | default([]) | selectattr('meta_pct', '>=', threshold | float)
+                  | rejectattr('data_pct', '>=', threshold | float) | list) }}
 
     - name: Count anomalies
       ansible.builtin.set_fact:
@@ -114,7 +155,10 @@
           {{ (report.hosts.values() | map(attribute='failed_units') | map('length') | sum)
              + (report.hosts.values() | selectattr('unmapped_owners', '>', 0) | list | length)
              + (report.hosts.values() | rejectattr('reachable') | list | length)
-             + (report.ct_priv_mismatch | length) + (report.bind_unmounted | length) }}
+             + (report.hosts.values() | map(attribute='disk_full') | map('length') | sum)
+             + (report.hosts.values() | selectattr('reachable') | selectattr('disk', 'equalto', []) | list | length)
+             + (report.ct_priv_mismatch | length) + (report.bind_unmounted | length)
+             + (report.thinpool_full | length) }}
 
     - name: Write JSON (atomic rename)
       ansible.builtin.copy:
@@ -131,11 +175,17 @@
 
           Anomalies: **{{ anomalies }}**
 
-          | Host | Class | Reachable | Failed units | Unmapped owners |
-          |---|---|---|---|---|
+          | Host | Class | Reachable | Failed units | Unmapped owners | Fullest disk | Over {{ threshold }}% |
+          |---|---|---|---|---|---|---|
           {% for h, v in report.hosts | dictsort %}
-          | {{ h }} | {{ v.class }} | {{ v.reachable }} | {{ v.failed_units | join(', ') or '—' }} | {{ v.unmapped_owners }} |
+          {% set top = v.disk | sort(attribute='pct', reverse=true) | first | default({}) %}
+          {% set fullest = (top.mount ~ ' ' ~ top.pct ~ '%') if top else '?' %}
+          {% set over = v.disk_full | map(attribute='mount') | join(', ') or '—' %}
+          | {{ h }} | {{ v.class }} | {{ v.reachable }} | {{ v.failed_units | join(', ') or '—' }} | {{ v.unmapped_owners }} | {{ fullest }} | {{ over }} |
           {% endfor %}
+
+          Thin pools: {% for t in report.thinpools %}{{ t.pool }} data {{ t.data_pct }}% meta {{ t.meta_pct }}%{{ '; ' if not loop.last }}{% endfor %}
+
 
           CT privilege/ownership mismatches: {{ report.ct_priv_mismatch | to_json }}
           Unmounted bind sources: {{ report.bind_unmounted | to_json }}
