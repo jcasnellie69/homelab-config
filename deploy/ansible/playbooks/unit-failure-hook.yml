@@ -1,5 +1,6 @@
 ---
 # D121526 | CHG-FLEET-UNIT-HEALTH-001 | deploy systemd OnFailure hook -> Semaphore remediation | JC | alpha + all guests
+# D121526T0930 | CHG-FLEET-UNIT-HEALTH-001 | all cluster nodes; skip hook_unsupported (read-only images) | JC | alpha, charlie, pve
 #
 # Installs on every host/guest:
 #   /usr/local/sbin/unit-failure-notify                     (posts to Semaphore)
@@ -14,7 +15,7 @@
 # Remove from a host: -e hook_state=absent
 
 - name: Deploy unit-failure hook
-  hosts: pve_host:pve_guests
+  hosts: pve_host:pve_guests:!hook_unsupported
   gather_facts: false
   vars:
     hook_state: present

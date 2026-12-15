@@ -1,22 +1,33 @@
 # D121526 | CHG-FLEET-UNIT-HEALTH-001 | PVE guest swimlanes for unit-health automation | JC | alpha + all guests
+# D121526T0930 | CHG-FLEET-UNIT-HEALTH-001 | add cluster nodes charlie + pve and their guests | JC | alpha, charlie, pve
 #
-# Swimlanes (single PVE node alpha -> lanes by guest class):
-#   pve_host   : the Proxmox host itself (SSH)
-#   lxc_unpriv : unprivileged containers, reached via `pct exec` on alpha
-#                (community.proxmox.proxmox_pct_remote) -- no per-guest SSH keys
-#   lxc_priv   : privileged containers (none since CT 409 was returned to unprivileged)
+# Cluster: pve-plex-oasis-alpha (192.168.4.10), pve-plex-oasis-charlie (.30),
+# pve (.249). Re-check with `pvecm nodes` and `pvesh get /cluster/resources`
+# when guests are added -- the audit only covers what is listed here.
+#
+# Swimlanes (lanes by guest class, across all three nodes):
+#   pve_host   : the Proxmox hosts themselves (SSH)
+#   lxc_unpriv : unprivileged containers, reached via `pct exec` on their node
+#                (community.proxmox.proxmox_pct_remote; ansible_host = the node)
+#   lxc_priv   : privileged containers (none)
 #   vm_ssh     : VMs reachable by SSH key
-#   vm_agent   : VMs reached only through the QEMU guest agent from alpha
-#                (tasks delegate to alpha and use `qm guest exec`)
+#   vm_agent   : VMs reached only through the QEMU guest agent from their node
+#                (tasks delegate to guest_exec_via and use `qm guest exec`)
+#   hook_unsupported : audited, but no OnFailure hook (read-only system image)
 # Host names are prefixed ct<vmid>-/vm<vmid>- to avoid clashing with generated.yml.
 all:
   children:
     pve_host:
+      vars:
+        ansible_user: root
+        pve_guest_class: host
       hosts:
-        alpha:
-          ansible_host: 192.168.4.10
-          ansible_user: root
-          pve_guest_class: host
+        alpha: {ansible_host: 192.168.4.10}
+        charlie: {ansible_host: 192.168.4.30}
+        pve:
+          ansible_host: 192.168.4.249
+          # Scrypted NVR storage runs near-full by design (retention by space)
+          disk_threshold_overrides: {/mnt/pve/nvr-storage: 95}
     lxc_unpriv:
       vars:
         ansible_connection: community.proxmox.proxmox_pct_remote
@@ -34,6 +45,11 @@ all:
         ct200-netbox: {proxmox_vmid: 200}
         ct203-prometheus: {proxmox_vmid: 203}
         ct409-pve-ansible: {proxmox_vmid: 409}
+        ct115-pihole: {proxmox_vmid: 115, ansible_host: 192.168.4.30}
+        ct10443-scrypted:
+          proxmox_vmid: 10443
+          ansible_host: 192.168.4.249
+          disk_threshold_overrides: {/mnt/nvr/large/nvr-storage: 95}
     lxc_priv:
       hosts: {}
     vm_ssh:
@@ -46,9 +62,12 @@ all:
       vars:
         pve_guest_class: vm
         ansible_connection: local
-        guest_exec_via: alpha
       hosts:
-        vm101-fileserver: {proxmox_vmid: 101, guest_ip: 192.168.4.60}
+        vm101-fileserver: {proxmox_vmid: 101, guest_ip: 192.168.4.60, guest_exec_via: alpha}
+        vm102-homeassistant: {proxmox_vmid: 102, guest_ip: 192.168.4.206, guest_exec_via: charlie}
+    hook_unsupported:
+      hosts:
+        vm102-homeassistant:
     pve_guests:
       children:
         lxc_unpriv:

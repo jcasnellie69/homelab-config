@@ -1,6 +1,7 @@
 ---
 # D121526 | CHG-FLEET-UNIT-HEALTH-001 | read-only fleet unit-health audit -> atomic JSON artifact | JC | alpha + all guests
 # D121526T0845 | CHG-FLEET-UNIT-HEALTH-001 | add disk/inode usage + thin-pool checks (CT 409 filled its 28G rootfs) | JC | alpha + all guests
+# D121526T0930 | CHG-FLEET-UNIT-HEALTH-001 | all three cluster nodes; portable disk probe; per-mount thresholds | JC | alpha, charlie, pve
 #
 # Scheduled hourly as a Semaphore template (fleet-remediation / unit-health-audit).
 # Read-only on every target. Writes /srv/artifacts/hc/unit-health-latest.json
@@ -11,13 +12,14 @@
 # Checks:
 #   failed_units       systemctl --failed on host + every guest
 #   unmapped_owners    core system paths (/etc,/usr,/var,/run + children) with no owner (UID-shift)
-#   ct_priv_mismatch   alpha: CT privilege flag vs host-side owner of its /etc
-#   bind_unmounted     alpha: CT bind-mount sources under /mnt/fileserver not on NFS
+#   ct_priv_mismatch   each node: CT privilege flag vs host-side owner of its /etc
+#   bind_unmounted     each node: CT bind-mount sources under /mnt/fileserver not on NFS
 #   disk_full          local filesystems at >= disk_threshold_pct (space or inodes) on host + every guest
 #                      (a reachable host returning no disk data also counts: the check must not go blind)
-#   thinpool_full      alpha: LVM thin pools at >= disk_threshold_pct (data or metadata)
+#   thinpool_full      each node: LVM thin pools at >= disk_threshold_pct (data or metadata)
 #
-# Threshold: -e disk_threshold_pct=N (default 85).
+# Threshold: -e disk_threshold_pct=N (default 85); per-mount overrides via the
+# host var disk_threshold_overrides (e.g. NVR storage that runs full by design).
 
 - name: Per-guest checks
   hosts: pve_host:pve_guests
@@ -47,14 +49,12 @@
       ansible.builtin.set_fact:
         audit_nouser: "{{ gc.stdout | trim | int(default=-1) }}"
 
-    # Local filesystems only (-l drops NFS, so the fileserver is checked once,
-    # on VM 101 itself); pseudo filesystems excluded.
+    # Writable local filesystems only (files/audit/disk-usage.sh: portable to
+    # busybox, skips read-only images, pseudo filesystems, NFS and FUSE).
     - name: Disk and inode usage
       ansible.builtin.include_tasks: tasks/guest_cmd.yml
       vars:
-        gc_cmd: >-
-          df -l -x tmpfs -x devtmpfs -x squashfs -x overlay -x efivarfs --output=target,pcent,ipcent 2>/dev/null
-          | tail -n +2 | awk '{gsub("%","",$2); gsub("%","",$3); print $1 "\t" $2 "\t" $3}'
+        gc_cmd: "{{ lookup('ansible.builtin.file', '../files/audit/disk-usage.sh') }}"
 
     - name: Keep disk usage
       ansible.builtin.set_fact:
@@ -66,8 +66,20 @@
           {%- endfor -%}
           {{- ns.l -}}
 
+    - name: Flag full filesystems (per-mount thresholds)
+      ansible.builtin.set_fact:
+        audit_disk_full: >-
+          {%- set ns = namespace(l=[]) -%}
+          {%- for d in audit_disk -%}
+          {%- set t = (disk_threshold_overrides | default({})).get(d.mount, disk_threshold_pct | default(85)) | int -%}
+          {%- if d.pct >= t or d.ipct >= t -%}
+          {%- set ns.l = ns.l + [d | combine({'threshold': t})] -%}
+          {%- endif -%}
+          {%- endfor -%}
+          {{- ns.l -}}
+
 - name: Host-side container checks
-  hosts: alpha
+  hosts: pve_host
   gather_facts: false
   tasks:
     - name: Privilege flag vs rootfs owner, and bind-mount sources
@@ -79,7 +91,7 @@
         lv = subprocess.run(["lvs", "--reportformat", "json", "-o", "vg_name,lv_name,data_percent,metadata_percent",
                              "-S", "segtype=thin-pool"], capture_output=True, text=True).stdout
         for r in (json.loads(lv)["report"][0]["lv"] if lv.strip() else []):
-            out["thinpools"].append({"pool": f'{r["vg_name"]}/{r["lv_name"]}',
+            out["thinpools"].append({"pool": f'{os.uname().nodename}:{r["vg_name"]}/{r["lv_name"]}',
                                      "data_pct": float(r["data_percent"] or 0), "meta_pct": float(r["metadata_percent"] or 0)})
         for line in subprocess.run(["pct", "list"], capture_output=True, text=True).stdout.splitlines()[1:]:
             f = line.split()
@@ -91,7 +103,7 @@
                 try:
                     uid = os.stat(f"/proc/{pid}/root/etc").st_uid
                     if unpriv != (uid >= 100000):
-                        out["ct_priv_mismatch"].append({"vmid": vmid, "unprivileged": unpriv, "etc_host_uid": uid})
+                        out["ct_priv_mismatch"].append({"node": os.uname().nodename, "vmid": vmid, "unprivileged": unpriv, "etc_host_uid": uid})
                 except OSError:
                     pass
             for m in re.finditer(r"^mp\d+:\s*(/[^,]+),", conf, re.M):
@@ -100,7 +112,7 @@
                     os.listdir(src)  # trigger automount
                     fs = subprocess.run(["findmnt", "-no", "FSTYPE", "--mountpoint", src], capture_output=True, text=True).stdout
                     if "nfs" not in fs:
-                        out["bind_unmounted"].append({"vmid": vmid, "source": src})
+                        out["bind_unmounted"].append({"node": os.uname().nodename, "vmid": vmid, "source": src})
         print(json.dumps(out))
         PY
       args:
@@ -118,6 +130,7 @@
   vars:
     out_dir: /srv/artifacts/hc
     threshold: "{{ disk_threshold_pct | default(85) | int }}"
+    nodes: "{{ groups['pve_host'] }}"
     audited: "{{ groups['pve_host'] + groups['pve_guests'] }}"
   tasks:
     - name: Collect per-host results
@@ -129,9 +142,7 @@
                'failed_units': hostvars[item].audit_failed | default(['<unreachable>']),
                'unmapped_owners': hostvars[item].audit_nouser | default(-1),
                'disk': hostvars[item].audit_disk | default([]),
-               'disk_full': (hostvars[item].audit_disk | default([]) | selectattr('pct', '>=', threshold | int) | list)
-                            + (hostvars[item].audit_disk | default([]) | selectattr('ipct', '>=', threshold | int)
-                               | rejectattr('pct', '>=', threshold | int) | list)}}) }}
+               'disk_full': hostvars[item].audit_disk_full | default([])}}) }}
       loop: "{{ audited }}"
 
     - name: Build report
@@ -140,14 +151,11 @@
           change_id: CHG-FLEET-UNIT-HEALTH-001
           generated: "{{ lookup('ansible.builtin.pipe', 'date -Is') }}"
           hosts: "{{ report_hosts }}"
-          ct_priv_mismatch: "{{ hostvars['alpha'].audit_host.ct_priv_mismatch | default([]) }}"
-          bind_unmounted: "{{ hostvars['alpha'].audit_host.bind_unmounted | default([]) }}"
+          ct_priv_mismatch: "{{ nodes | map('extract', hostvars, ['audit_host', 'ct_priv_mismatch']) | select('defined') | flatten }}"
+          bind_unmounted: "{{ nodes | map('extract', hostvars, ['audit_host', 'bind_unmounted']) | select('defined') | flatten }}"
+          unaudited_nodes: "{{ nodes | map('extract', hostvars) | rejectattr('audit_host', 'defined') | map(attribute='inventory_hostname') | list }}"
           disk_threshold_pct: "{{ threshold | int }}"
-          thinpools: "{{ hostvars['alpha'].audit_host.thinpools | default([]) }}"
-          thinpool_full: >-
-            {{ (hostvars['alpha'].audit_host.thinpools | default([]) | selectattr('data_pct', '>=', threshold | float) | list)
-               + (hostvars['alpha'].audit_host.thinpools | default([]) | selectattr('meta_pct', '>=', threshold | float)
-                  | rejectattr('data_pct', '>=', threshold | float) | list) }}
+          thinpools: "{{ nodes | map('extract', hostvars, ['audit_host', 'thinpools']) | select('defined') | flatten }}"
 
     - name: Count anomalies
       ansible.builtin.set_fact:
@@ -158,7 +166,9 @@
              + (report.hosts.values() | map(attribute='disk_full') | map('length') | sum)
              + (report.hosts.values() | selectattr('reachable') | selectattr('disk', 'equalto', []) | list | length)
              + (report.ct_priv_mismatch | length) + (report.bind_unmounted | length)
-             + (report.thinpool_full | length) }}
+             + (report.thinpools | selectattr('data_pct', '>=', threshold | float) | list | length)
+             + (report.thinpools | rejectattr('data_pct', '>=', threshold | float) | selectattr('meta_pct', '>=', threshold | float) | list | length)
+             + (report.unaudited_nodes | length) }}
 
     - name: Write JSON (atomic rename)
       ansible.builtin.copy:
@@ -187,6 +197,7 @@
           Thin pools: {% for t in report.thinpools %}{{ t.pool }} data {{ t.data_pct }}% meta {{ t.meta_pct }}%{{ '; ' if not loop.last }}{% endfor %}
 
 
+          Nodes without host-side results: {{ report.unaudited_nodes | to_json }}
           CT privilege/ownership mismatches: {{ report.ct_priv_mismatch | to_json }}
           Unmounted bind sources: {{ report.bind_unmounted | to_json }}
 
