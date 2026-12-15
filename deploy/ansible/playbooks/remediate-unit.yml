@@ -62,7 +62,9 @@
     - name: Unmapped-owner probe (uid-shift signature)
       ansible.builtin.include_tasks: tasks/guest_cmd.yml
       vars:
-        gc_cmd: "find /etc /usr /usr/bin /var /var/lib /var/spool /run -maxdepth 1 \\( -nouser -o -nogroup \\) ! \\( -uid +61183 -uid -65520 \\) -print -quit 2>/dev/null"
+        gc_cmd: >-
+          find /etc /usr /usr/bin /var /var/lib /var/spool /run -maxdepth 1
+          \( -nouser -o -nogroup \) ! \( -uid +61183 -uid -65520 \) -print -quit 2>/dev/null
 
     - name: Keep probe
       ansible.builtin.set_fact:
