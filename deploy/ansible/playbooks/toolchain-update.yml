@@ -1,0 +1,219 @@
+---
+# D121526 | CHG-FLEET-UNIT-HEALTH-001 | weekly toolchain currency with smoke test + auto-rollback | JC | ct409 (control node)
+#
+# Scheduled weekly in Semaphore (fleet-remediation / toolchain-update). Runs as
+# root on CT 409 (via pct_remote, also when Semaphore starts it).
+#
+#   1. Resolve the newest collections allowed by collections/requirements.yml
+#      (majors pinned) into a staging dir; compare with what is installed.
+#   2. Only if something changed: snapshot both collection paths (kept, never
+#      deleted), apply, record pip freeze, upgrade ansible-core within its minor
+#      pin and ansible-lint.
+#   3. Smoke test: --syntax-check every playbook + a pct_remote round trip.
+#      Failure -> restore the snapshot and the pip freeze, end red.
+#   4. Report: /srv/artifacts/hc/toolchain-latest.json (atomic). Semaphore
+#      binary: version check only -- upgrading it stays a human decision.
+
+- name: Toolchain update
+  hosts: ct409-pve-ansible
+  gather_facts: false
+  vars:
+    collection_paths:
+      - /root/.ansible/collections
+      - /usr/share/ansible/collections
+    work: /var/lib/toolchain-update
+    backups: /var/backups/toolchain-update
+    pip_specs:
+      - "ansible-core>=2.19,<2.20"
+      - "ansible-lint"
+    smoke_ct: ct103-scanopy
+    repo_ansible_dir: "{{ playbook_dir }}/.."
+    report_file: /srv/artifacts/hc/toolchain-latest.json
+  tasks:
+    - name: Timestamp
+      ansible.builtin.set_fact:
+        ts: "{{ lookup('ansible.builtin.pipe', 'date +D%m%d%yT%H%M') }}"
+
+    - name: Work and backup directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        mode: "0700"
+      loop: ["{{ work }}", "{{ backups }}"]
+
+    - name: Stage requirements
+      ansible.builtin.copy:
+        src: "{{ repo_ansible_dir }}/collections/requirements.yml"
+        dest: "{{ work }}/requirements.yml"
+        mode: "0644"
+
+    - name: Resolve newest allowed collections into staging
+      ansible.builtin.command:
+        argv: [ansible-galaxy, collection, install, -r, "{{ work }}/requirements.yml",
+               -p, "{{ work }}/staging-{{ ts }}", --force]
+      register: stage
+      changed_when: false
+
+    - name: Compare staged vs installed versions
+      ansible.builtin.shell: |
+        set -euo pipefail
+        python3 - <<'PY'
+        import glob, json, os
+        def versions(root):
+            out = {}
+            for m in glob.glob(os.path.join(root, "ansible_collections/*/*/MANIFEST.json")):
+                ci = json.load(open(m))["collection_info"]
+                out[f"{ci['namespace']}.{ci['name']}"] = ci["version"]
+            return out
+        staged = versions("{{ work }}/staging-{{ ts }}")
+        diff = {}
+        for p in {{ collection_paths | to_json }}:
+            have = versions(p)
+            for k, v in staged.items():
+                if have.get(k) != v:
+                    diff.setdefault(p, {})[k] = {"from": have.get(k), "to": v}
+        print(json.dumps({"staged": staged, "diff": diff}))
+        PY
+      args:
+        executable: /bin/bash
+      register: cmp
+      changed_when: false
+
+    - name: Plan
+      ansible.builtin.set_fact:
+        coll: "{{ cmp.stdout | from_json }}"
+
+    - name: Pip state before
+      ansible.builtin.shell: "set -o pipefail; pip3 freeze 2>/dev/null | grep -iE '^(ansible-core|ansible-lint)==' || true"
+      args:
+        executable: /bin/bash
+      register: pip_before
+      changed_when: false
+
+    - name: Pip would change?
+      ansible.builtin.shell: "set -o pipefail; pip3 install --dry-run --upgrade {{ pip_specs | map('quote') | join(' ') }} 2>&1 | sed -n 's/^Would install //p'"
+      args:
+        executable: /bin/bash
+      register: pip_plan
+      changed_when: false
+
+    - name: Apply updates
+      when: coll.diff | length > 0 or pip_plan.stdout | trim | length > 0
+      block:
+        - name: Snapshot collection paths (kept)
+          ansible.builtin.command:
+            argv: [tar, -C, "{{ item | dirname }}", -czf,
+                   "{{ backups }}/{{ item | replace('/', '_') }}-{{ ts }}.tgz", "{{ item | basename }}"]
+          loop: "{{ collection_paths }}"
+          changed_when: true
+
+        - name: Record pip freeze (kept)
+          ansible.builtin.copy:
+            dest: "{{ backups }}/pip-freeze-{{ ts }}.txt"
+            content: "{{ pip_before.stdout }}\n"
+            mode: "0600"
+
+        - name: Apply staged collections to each path
+          ansible.builtin.command:
+            argv: [ansible-galaxy, collection, install, -r, "{{ work }}/requirements.yml", -p, "{{ item }}", --force]
+          loop: "{{ coll.diff.keys() | list }}"
+          changed_when: true
+
+        - name: Upgrade pip-managed tools within pins
+          ansible.builtin.command:
+            argv: "{{ ['pip3', 'install', '--upgrade'] + pip_specs }}"
+          when: pip_plan.stdout | trim | length > 0
+          changed_when: true
+
+        - name: Smoke test -- syntax-check every playbook
+          ansible.builtin.shell: |
+            set -e
+            cd {{ repo_ansible_dir }}
+            for p in playbooks/*.yml; do
+              ANSIBLE_CONFIG=./ansible.cfg ansible-playbook -i inventory/pve-guests.yml --syntax-check "$p" \
+                -e target_host=ct103-scanopy -e unit=x.service >/dev/null
+            done
+          args:
+            executable: /bin/bash
+          changed_when: false
+
+        - name: Smoke test -- pct_remote round trip
+          ansible.builtin.command:
+            argv: [ansible, -i, "{{ repo_ansible_dir }}/inventory/pve-guests.yml", "{{ smoke_ct }}", -m, ansible.builtin.ping]
+          environment:
+            ANSIBLE_CONFIG: "{{ repo_ansible_dir }}/ansible.cfg"
+          changed_when: false
+
+        - name: Applied
+          ansible.builtin.set_fact:
+            outcome: applied
+      rescue:
+        - name: Roll back collections from snapshot
+          ansible.builtin.shell: |
+            set -eo pipefail
+            for p in {{ collection_paths | join(' ') }}; do
+              s="{{ backups }}/$(echo "$p" | tr / _)-{{ ts }}.tgz"
+              [ -f "$s" ] || continue
+              mv "$p" "$p.failed-{{ ts }}"
+              tar -C "$(dirname "$p")" -xzf "$s"
+            done
+          args:
+            executable: /bin/bash
+          changed_when: true
+
+        - name: Roll back pip tools
+          ansible.builtin.command:
+            argv: "{{ ['pip3', 'install'] + pip_before.stdout_lines }}"
+          when: pip_before.stdout_lines | length > 0
+          changed_when: true
+
+        - name: Rolled back
+          ansible.builtin.set_fact:
+            outcome: rolled-back
+
+    - name: Semaphore version (report only)
+      ansible.builtin.shell: |
+        set -o pipefail
+        installed=$(semaphore version 2>/dev/null | head -1)
+        latest=$(curl -fsS -m 10 https://api.github.com/repos/semaphoreui/semaphore/releases/latest |
+                 python3 -c 'import json,sys; print(json.load(sys.stdin).get("tag_name",""))' || echo unknown)
+        echo "{\"installed\": \"$installed\", \"latest\": \"$latest\"}"
+      args:
+        executable: /bin/bash
+      register: sema
+      changed_when: false
+      failed_when: false
+
+    - name: Pip state after
+      ansible.builtin.shell: "set -o pipefail; pip3 freeze 2>/dev/null | grep -iE '^(ansible-core|ansible-lint)==' || true"
+      args:
+        executable: /bin/bash
+      register: pip_after
+      changed_when: false
+
+    - name: Write report (atomic)
+      ansible.builtin.copy:
+        dest: "{{ report_file }}"
+        mode: "0644"
+        content: "{{ report | to_nice_json }}\n"
+      vars:
+        report:
+          change_id: CHG-FLEET-UNIT-HEALTH-001
+          generated: "{{ lookup('ansible.builtin.pipe', 'date -Is') }}"
+          outcome: "{{ outcome | default('current') }}"
+          collections_staged: "{{ coll.staged }}"
+          collections_changed: "{{ coll.diff }}"
+          pip_before: "{{ pip_before.stdout_lines }}"
+          pip_after: "{{ pip_after.stdout_lines }}"
+          semaphore: "{{ sema.stdout | from_json if sema.rc == 0 and sema.stdout else {} }}"
+          snapshots: "{{ backups }}"
+
+    - name: Discard staging (scratch, not a backup)
+      ansible.builtin.file:
+        path: "{{ work }}/staging-{{ ts }}"
+        state: absent
+
+    - name: Rollback happened?
+      ansible.builtin.fail:
+        msg: "toolchain update failed its smoke test and was rolled back -- see {{ report_file }}"
+      when: (outcome | default('current')) == 'rolled-back'

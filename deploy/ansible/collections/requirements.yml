@@ -1,7 +1,16 @@
 ---
+# D121526 | CHG-FLEET-UNIT-HEALTH-001 | version floors + major pins for toolchain-update | JC | ct409
+# Floors = versions verified on CT 409 (2026-12-15). Majors are pinned so the
+# weekly toolchain-update (playbooks/toolchain-update.yml) only takes minors and
+# patches automatically; a major bump is a deliberate edit to this file.
 collections:
   - name: community.proxmox
-  - name: netbox.netbox
-  - name: ansibleguy.opnsense
+    version: ">=2.1.0,<3.0.0"
   - name: community.general
+    version: ">=14.1.0,<15.0.0"
   - name: ansible.posix
+    version: ">=2.2.2,<3.0.0"
+  - name: netbox.netbox
+    version: ">=3.22.0,<4.0.0"
+  - name: ansibleguy.opnsense
+    version: ">=1.2.16,<2.0.0"

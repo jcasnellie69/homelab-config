@@ -1,0 +1,157 @@
+---
+# D121526 | CHG-FLEET-UNIT-HEALTH-001 | deploy systemd OnFailure hook -> Semaphore remediation | JC | alpha + all guests
+#
+# Installs on every host/guest:
+#   /usr/local/sbin/unit-failure-notify                     (posts to Semaphore)
+#   /etc/systemd/system/unit-failure-notify@.service        (oneshot, instance = failed unit)
+#   /etc/systemd/system/{service,mount}.d/10-unit-failure-notify.conf   OnFailure= for all services/mounts
+#   /etc/systemd/system/unit-failure-notify@.service.d/10-unit-failure-notify.conf  resets OnFailure= (no recursion)
+#   /etc/unit-failure-notify/env                            (root 0600; token for the scoped task_runner user)
+#
+# Run as root on CT 409 (reads the token from /etc/semaphore, which Semaphore
+# itself cannot read):
+#   ansible-playbook -i inventory/pve-guests.yml playbooks/unit-failure-hook.yml
+# Remove from a host: -e hook_state=absent
+
+- name: Deploy unit-failure hook
+  hosts: pve_host:pve_guests
+  gather_facts: false
+  vars:
+    hook_state: present
+    fleet_ids_file: /etc/semaphore/fleet-ids.json
+    notify_token_file: /etc/semaphore/fleet-notify.token
+    semaphore_url: "http://192.168.4.52:3000"
+    fleet_ids: "{{ lookup('ansible.builtin.file', fleet_ids_file) | from_json }}"
+    hook_files:
+      - dest: /usr/local/sbin/unit-failure-notify
+        mode: "0755"
+        content: "{{ lookup('ansible.builtin.file', '../files/unit-failure-hook/unit-failure-notify') }}\n"
+      - dest: /etc/systemd/system/unit-failure-notify@.service
+        mode: "0644"
+        content: |
+          # D121526 | CHG-FLEET-UNIT-HEALTH-001 | report a failed unit to the remediation pipeline | JC | {{ inventory_hostname }}
+          [Unit]
+          Description=Report failure of %i to the fleet remediation pipeline
+          After=network-online.target
+
+          [Service]
+          Type=oneshot
+          ExecStart=/usr/local/sbin/unit-failure-notify %i
+      - dest: /etc/systemd/system/service.d/10-unit-failure-notify.conf
+        mode: "0644"
+        content: &onfailure |
+          # D121526 | CHG-FLEET-UNIT-HEALTH-001 | every unit of this type reports its failures | JC | {{ inventory_hostname }}
+          [Unit]
+          OnFailure=unit-failure-notify@%n.service
+      - dest: /etc/systemd/system/mount.d/10-unit-failure-notify.conf
+        mode: "0644"
+        content: *onfailure
+      - dest: /etc/systemd/system/unit-failure-notify@.service.d/10-unit-failure-notify.conf
+        mode: "0644"
+        content: |
+          # D121526 | CHG-FLEET-UNIT-HEALTH-001 | the notifier must not notify about itself | JC | {{ inventory_hostname }}
+          [Unit]
+          OnFailure=
+      - dest: /etc/unit-failure-notify/env
+        mode: "0600"
+        content: |
+          # D121526 | CHG-FLEET-UNIT-HEALTH-001 | notifier config | JC | {{ inventory_hostname }}
+          SEMAPHORE_URL={{ semaphore_url }}
+          PROJECT_ID={{ fleet_ids.project_id }}
+          TEMPLATE_ID={{ fleet_ids.templates['remediate-unit'] }}
+          TOKEN={{ lookup('ansible.builtin.file', notify_token_file) }}
+          INVENTORY_HOST={{ inventory_hostname }}
+          DEBOUNCE=300
+  tasks:
+    # ---- direct (CTs via pct exec, SSH hosts) ----
+    - name: Install hook files (direct)
+      when: guest_exec_via is not defined and hook_state == 'present'
+      block:
+        - name: Directories
+          ansible.builtin.file:
+            path: "{{ item }}"
+            state: directory
+            mode: "0755"
+          loop:
+            - /etc/systemd/system/service.d
+            - /etc/systemd/system/mount.d
+            - /etc/systemd/system/unit-failure-notify@.service.d
+            - /etc/unit-failure-notify
+
+        - name: Files
+          ansible.builtin.copy:
+            dest: "{{ item.dest }}"
+            content: "{{ item.content }}"
+            mode: "{{ item.mode }}"
+          loop: "{{ hook_files }}"
+          loop_control:
+            label: "{{ item.dest }}"
+          no_log: "{{ item.dest == '/etc/unit-failure-notify/env' }}"
+          register: hook_copy
+
+        - name: Reload systemd  # noqa: no-handler -- must precede the verify step in this play
+          ansible.builtin.systemd_service:
+            daemon_reload: true
+          when: hook_copy is changed
+
+    # ---- guest agent (VM 101) ----
+    - name: Install hook files (guest agent)
+      when: guest_exec_via is defined and hook_state == 'present'
+      ansible.builtin.shell: |
+        set -euo pipefail
+        want=$(printf '%s' "$CONTENT" | sha256sum | cut -d' ' -f1)
+        have=$(qm guest exec {{ proxmox_vmid }} -- sh -c "sha256sum {{ item.dest }} 2>/dev/null | cut -d' ' -f1" |
+               python3 -c 'import json,sys; print(json.load(sys.stdin).get("out-data","").strip())')
+        [ "$want" = "$have" ] && { echo OK; exit 0; }
+        d={{ item.dest }}
+        printf '%s' "$CONTENT" | qm guest exec {{ proxmox_vmid }} --pass-stdin 1 -- sh -c \
+          "mkdir -p \$(dirname $d) && cat > $d.tmp && chmod {{ item.mode }} $d.tmp && mv $d.tmp $d" >/dev/null
+        echo CHANGED
+      args:
+        executable: /bin/bash
+      environment:
+        CONTENT: "{{ item.content }}"
+      delegate_to: "{{ guest_exec_via | default(inventory_hostname) }}"
+      loop: "{{ hook_files }}"
+      loop_control:
+        label: "{{ item.dest }}"
+      no_log: "{{ item.dest == '/etc/unit-failure-notify/env' }}"
+      register: agent_copy
+      changed_when: "'CHANGED' in agent_copy.stdout"
+
+    - name: Reload systemd (guest agent)
+      ansible.builtin.command: "qm guest exec {{ proxmox_vmid }} -- systemctl daemon-reload"
+      delegate_to: "{{ guest_exec_via | default(inventory_hostname) }}"
+      when: guest_exec_via is defined and agent_copy is changed
+      changed_when: true
+
+    # ---- removal ----
+    - name: Remove hook (direct)
+      when: guest_exec_via is not defined and hook_state == 'absent'
+      block:
+        - name: Remove files
+          ansible.builtin.file:
+            path: "{{ item.dest }}"
+            state: absent
+          loop: "{{ hook_files }}"
+          loop_control:
+            label: "{{ item.dest }}"
+          no_log: true
+
+        - name: Reload systemd after removal
+          ansible.builtin.systemd_service:
+            daemon_reload: true
+
+    # ---- verify ----
+    - name: Hook is wired (OnFailure on a known service)
+      ansible.builtin.include_tasks: tasks/guest_cmd.yml
+      vars:
+        gc_cmd: "systemctl show -p OnFailure --value systemd-journald.service"
+      when: hook_state == 'present'
+
+    - name: Assert OnFailure includes the notifier
+      ansible.builtin.assert:
+        that: "'unit-failure-notify@systemd-journald.service.service' in gc.stdout"
+        fail_msg: "OnFailure not wired: {{ gc.stdout }}"
+        quiet: true
+      when: hook_state == 'present'
