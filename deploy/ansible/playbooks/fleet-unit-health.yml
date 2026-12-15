@@ -1,0 +1,185 @@
+---
+# D121526 | CHG-FLEET-UNIT-HEALTH-001 | converge known fleet unit anomalies | JC | alpha + all guests
+#
+# Run:  ansible-playbook -i inventory/pve-guests.yml playbooks/fleet-unit-health.yml
+#
+# Fixes (all idempotent):
+#   1. Units that cannot work inside an unprivileged LXC are masked -- only when
+#      present AND failed on that guest (healthy units are never touched).
+#   2. CT 200: drop ip6=dhcp (LAN has no DHCPv6; the hang killed the IPv4 lease).
+#   3. VM 101: nsswitch `hosts: dns dns` -> `files dns`; postfix inet_interfaces=loopback-only.
+#   4. CT 409: git safe.directory for the root-squashed NFS checkout; one-time
+#      Semaphore cookie-key rotation (keys were exposed in a discovery transcript).
+
+- name: Mask units that cannot run in an unprivileged container
+  hosts: lxc_unpriv
+  gather_facts: false
+  vars:
+    lxc_irrelevant_units:
+      - nvmf-autoconnect.service
+      - openipmi.service
+      - zfs-mount.service
+      - zfs-share.service
+      - zfs-zed.service
+      - run-rpc_pipefs.mount
+      - sys-kernel-config.mount
+      - sys-kernel-debug.mount
+  tasks:
+    - name: List failed units
+      ansible.builtin.command: systemctl --failed --plain --no-legend --full  # noqa: command-instead-of-module
+      register: failed_units
+      changed_when: false
+
+    - name: Mask failed LXC-irrelevant units
+      ansible.builtin.systemd_service:
+        name: "{{ item }}"
+        masked: true
+      loop: "{{ failed_units.stdout_lines | map('split') | map('first') | select('in', lxc_irrelevant_units) | list }}"
+      register: masked
+
+    - name: Clear failed state of masked units
+      ansible.builtin.command: "systemctl reset-failed {{ item.item }}"
+      loop: "{{ masked.results | selectattr('changed') | list }}"
+      loop_control:
+        label: "{{ item.item }}"
+      changed_when: true
+
+- name: CT 200 netbox -- stop DHCPv6 hang
+  hosts: alpha
+  gather_facts: false
+  vars:
+    ctid: 200
+  tasks:
+    - name: Read net0
+      ansible.builtin.shell: "set -o pipefail; pct config {{ ctid }} | sed -n 's/^net0: //p'"
+      args:
+        executable: /bin/bash
+      register: net0
+      changed_when: false
+
+    # PVE 9 rejects ip6=auto with host-managed=1; dropping ip6=dhcp stops the DHCPv6
+    # hang while the kernel still autoconfigures IPv6 from router advertisements.
+    - name: Remove ip6=dhcp (keeps every other net0 option)
+      ansible.builtin.command: "pct set {{ ctid }} --net0 {{ net0.stdout | regex_replace(',?ip6=dhcp', '') }}"
+      when: "'ip6=dhcp' in net0.stdout"
+      changed_when: true
+      register: net0_set
+
+    - name: Restart networking inside CT 200  # noqa: no-handler
+      ansible.builtin.command: "pct exec {{ ctid }} -- systemctl restart networking"
+      when: net0_set is changed
+      changed_when: true
+
+    - name: CT 200 has an IPv4 address and networking is active
+      ansible.builtin.shell: |
+        set -o pipefail
+        pct exec {{ ctid }} -- systemctl is-active networking
+        pct exec {{ ctid }} -- ip -4 -br addr show eth0 | grep -q ' UP .*[0-9]\+\.[0-9]\+\.[0-9]\+\.[0-9]\+/'
+      args:
+        executable: /bin/bash
+      register: ct200_net
+      retries: 6
+      delay: 10
+      until: ct200_net.rc == 0
+      changed_when: false
+
+- name: VM 101 fileserver -- name resolution + postfix (via guest agent)
+  hosts: alpha
+  gather_facts: false
+  vars:
+    vmid: 101
+  tasks:
+    - name: Fix nsswitch and postfix inside VM 101
+      ansible.builtin.shell: |
+        set -euo pipefail
+        ge() {
+          r=$(qm guest exec {{ vmid }} --timeout 120 -- "$@")
+          echo "$r" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("out-data","").strip()); sys.exit(d.get("exitcode",1))'
+        }
+        changed=0
+        if ge grep -qE '^hosts:\s+dns dns\s*$' /etc/nsswitch.conf >/dev/null; then
+          ge cp -a /etc/nsswitch.conf "/etc/nsswitch.conf.$(date +D%m%d%yT%H%M)" >/dev/null
+          ge sed -i -E 's/^hosts:\s+dns dns\s*$/hosts:          files dns/' /etc/nsswitch.conf >/dev/null
+          changed=1
+        fi
+        if [ "$(ge postconf -h inet_interfaces)" != "loopback-only" ]; then
+          ge cp -a /etc/postfix/main.cf "/etc/postfix/main.cf.$(date +D%m%d%yT%H%M)" >/dev/null
+          ge postconf -e inet_interfaces=loopback-only >/dev/null
+          changed=1
+        fi
+        if [ "$(ge systemctl is-active postfix@- || true)" != "active" ]; then
+          ge systemctl reset-failed postfix@- >/dev/null || true
+          ge systemctl restart postfix@- >/dev/null
+          changed=1
+        fi
+        [ "$(ge systemctl is-active postfix@-)" = "active" ]
+        [ $changed = 1 ] && echo CHANGED || echo OK
+      args:
+        executable: /bin/bash
+      register: vm101
+      changed_when: "'CHANGED' in vm101.stdout"
+
+- name: CT 409 control node housekeeping
+  hosts: ct409-pve-ansible
+  gather_facts: false
+  tasks:
+    - name: Trust the NFS-backed homelab-config checkout (owned by nobody in an unprivileged CT)
+      community.general.git_config:
+        name: safe.directory
+        scope: global
+        value: /srv/homelab-config
+        add_mode: add
+
+    - name: Check cookie-rotation marker
+      ansible.builtin.stat:
+        path: /etc/semaphore/.cookie-keys-rotated-CHG-FLEET-UNIT-HEALTH-001
+      register: rotated
+
+    - name: Rotate Semaphore cookie keys once (sessions are invalidated; re-login required)
+      when: not rotated.stat.exists
+      block:
+        - name: Back up Semaphore config
+          ansible.builtin.copy:
+            src: /etc/semaphore/config.json
+            dest: "/etc/semaphore/config.json.{{ lookup('ansible.builtin.pipe', 'date +D%m%d%yT%H%M') }}"
+            remote_src: true
+            mode: "0600"
+
+        - name: Write new cookie keys
+          ansible.builtin.shell: |
+            set -euo pipefail
+            python3 - <<'PY'
+            import base64, json, os
+            p = "/etc/semaphore/config.json"
+            c = json.load(open(p))
+            c["cookie_hash"] = base64.b64encode(os.urandom(32)).decode()
+            c["cookie_encryption"] = base64.b64encode(os.urandom(32)).decode()
+            tmp = p + ".tmp"
+            with open(tmp, "w") as fh:
+                json.dump(c, fh, indent="\t")
+            os.chmod(tmp, os.stat(p).st_mode & 0o7777)
+            os.replace(tmp, p)
+            PY
+          args:
+            executable: /bin/bash
+          no_log: true
+          changed_when: true
+
+        - name: Restart Semaphore
+          ansible.builtin.systemd_service:
+            name: semaphore
+            state: restarted
+
+        - name: Semaphore answers after restart
+          ansible.builtin.uri:
+            url: http://127.0.0.1:3000/api/ping
+          register: ping
+          retries: 10
+          delay: 3
+          until: ping.status == 200
+
+        - name: Record rotation marker
+          ansible.builtin.copy:
+            dest: /etc/semaphore/.cookie-keys-rotated-CHG-FLEET-UNIT-HEALTH-001
+            content: "rotated {{ lookup('ansible.builtin.pipe', 'date -Is') }}\n"
+            mode: "0600"

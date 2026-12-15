@@ -1,0 +1,70 @@
+# D121526 | CHG-FLEET-UNIT-HEALTH-001 | allowlisted failure signatures for event-driven unit repair | JC | ct409 semaphore
+#
+# Read by scripts/hc/classify_unit_failure.py (via playbooks/remediate-unit.yml).
+# Signatures are evaluated top to bottom; the first match wins. Anything that
+# matches nothing is reported only (the Semaphore task ends red: needs a human).
+# Auto-repair never deletes, reformats, flips privileges, restores or reboots.
+
+rate_limit_seconds: 3600        # max one automatic repair per host+unit per hour
+
+# unit -> units it depends on (restarted first for dependency-down)
+dependencies:
+  semaphore.service: [mariadb.service]
+  netbox.service: [postgresql.service, redis-server.service]
+  netbox-rq.service: [postgresql.service, redis-server.service]
+
+# units that may be restarted once for a plain transient failure
+restartable_units:
+  - nginx.service
+  - filebrowser.service
+  - webmin.service
+  - semaphore.service
+  - mariadb.service
+  - postfix@-.service
+  - netbox.service
+  - netbox-rq.service
+  - prometheus.service
+  - prometheus-node-exporter.service
+  - docker.service
+  - repository-scan-agent.service
+
+signatures:
+  - id: uid-shift
+    action: report                  # human gate: repair is scripts/hc/ct_uid_shift_repair.py
+    why: rootfs has files with unmapped owners (privilege mode / ownership mismatch)
+    match:
+      journal_regex: "(Permission denied|EACCES|Operation not permitted)"
+      requires_nouser: true
+
+  - id: start-limit-hit
+    action: reset_and_restart
+    why: unit tripped StartLimitBurst; clear and try once more
+    match:
+      result: start-limit-hit
+
+  - id: permission-denied-runtime-dir
+    action: tmpfiles_and_restart
+    why: runtime directory missing or wrong owner; re-run tmpfiles
+    match:
+      journal_regex: "(cannot create|can't create|unable to create) /run/[^ ]*.*Permission denied|/run/[^ :]+: Permission denied"
+
+  - id: dependency-down
+    action: restart_dependencies
+    why: unit could not reach a local dependency
+    match:
+      journal_regex: "connection refused|Can't connect to local (MySQL|MariaDB) server|could not connect to server"
+      requires_dependency: true
+
+  - id: nfs-mount-timeout
+    action: retrigger_mount
+    why: NFS mount timed out (server came up later)
+    match:
+      unit_regex: "\\.(auto)?mount$"
+      journal_regex: "Mounting timed out|mount\\.nfs4?: |Connection timed out"
+
+  - id: transient-exit
+    action: restart_once
+    why: allowlisted service exited; one restart
+    match:
+      unit_in_restartable: true
+      result_in: [exit-code, signal, core-dump, timeout, watchdog]

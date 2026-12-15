@@ -1,0 +1,184 @@
+---
+# D121526 | CHG-FLEET-UNIT-HEALTH-001 | event-driven remediation of one failed systemd unit | JC | ct409 semaphore -> all guests
+#
+# Triggered by unit-failure-notify@.service (systemd OnFailure=) on every guest
+# through the Semaphore API, with extra vars: target_host, unit, unit_result.
+# Posted data is treated as a hint only: the journal and unit state are re-read
+# from the target, and the target must be an inventory host.
+#
+# Outcome is recorded in /srv/artifacts/hc/unit-events.jsonl. The task ends red
+# ("needs human") when nothing allowlisted matched, the signature is report-only,
+# the rate limit is hit, or the repair did not bring the unit back.
+#
+# Manual run:
+#   ansible-playbook -i inventory/pve-guests.yml playbooks/remediate-unit.yml \
+#     -e target_host=ct103-scanopy -e unit=nginx.service
+
+- name: Validate remediation request
+  hosts: localhost
+  gather_facts: false
+  any_errors_fatal: true
+  tasks:
+    - name: Request names a real inventory host and a sane unit name
+      ansible.builtin.assert:
+        that:
+          - target_host is defined and target_host is match('^[a-z0-9][a-z0-9-]*$')
+          - target_host in groups['all']
+          - unit is defined and unit is match('^[A-Za-z0-9@._:\\\\-]+\\.(service|mount|automount|socket|timer)$')
+          - not (unit is match('^unit-failure-notify@'))
+        fail_msg: "rejected request target_host={{ target_host | default('') }} unit={{ unit | default('') }}"
+
+- name: Classify and remediate
+  hosts: "{{ target_host | default('no-target-given') }}"
+  gather_facts: false
+  vars_files:
+    - ../../../configs/unit-remediation-catalog.yml
+  vars:
+    state_host: ct409-pve-ansible
+    state_file: /var/lib/unit-repair/state.json
+    events_file: /srv/artifacts/hc/unit-events.jsonl
+    unit_result: ""
+    state_key: "{{ inventory_hostname }}|{{ unit }}"
+  tasks:
+    - name: Current unit state
+      ansible.builtin.include_tasks: tasks/guest_cmd.yml
+      vars:
+        gc_cmd: "systemctl show -p ActiveState -p Result --value {{ unit | quote }}"
+
+    - name: Record state
+      ansible.builtin.set_fact:
+        unit_active: "{{ (gc.stdout.split('\n') + ['', ''])[0] }}"
+        unit_result_now: "{{ (gc.stdout.split('\n') + ['', ''])[1] | default(unit_result, true) }}"
+
+    - name: Journal tail (read from the target, not trusted from the request)
+      ansible.builtin.include_tasks: tasks/guest_cmd.yml
+      vars:
+        gc_cmd: "journalctl -u {{ unit | quote }} -n 60 -o cat --no-pager 2>/dev/null | tail -c 20000"
+
+    - name: Keep journal
+      ansible.builtin.set_fact:
+        unit_journal: "{{ gc.stdout }}"
+
+    - name: Unmapped-owner probe (uid-shift signature)
+      ansible.builtin.include_tasks: tasks/guest_cmd.yml
+      vars:
+        gc_cmd: "find /etc /usr /usr/bin /var /var/lib /var/spool /run -maxdepth 1 \\( -nouser -o -nogroup \\) ! \\( -uid +61183 -uid -65520 \\) -print -quit 2>/dev/null"
+
+    - name: Keep probe
+      ansible.builtin.set_fact:
+        has_nouser: "{{ gc.stdout | trim | length > 0 }}"
+
+    - name: Classify
+      ansible.builtin.command:
+        argv:
+          - python3
+          - "{{ playbook_dir }}/../../../scripts/hc/classify_unit_failure.py"
+          - --catalog
+          - "{{ playbook_dir }}/../../../configs/unit-remediation-catalog.yml"
+        stdin: "{{ {'unit': unit, 'result': unit_result_now, 'journal': unit_journal, 'nouser': has_nouser | bool} | to_json }}"
+      delegate_to: localhost
+      register: cls_raw
+      changed_when: false
+
+    - name: Classification
+      ansible.builtin.set_fact:
+        cls: "{{ cls_raw.stdout | from_json }}"
+
+    - name: Read rate-limit state
+      ansible.builtin.shell: "mkdir -p {{ state_file | dirname }} && cat {{ state_file }} 2>/dev/null || echo '{}'"
+      delegate_to: "{{ state_host }}"
+      register: state_raw
+      changed_when: false
+
+    - name: Rate-limit inputs
+      ansible.builtin.set_fact:
+        now_epoch: "{{ lookup('ansible.builtin.pipe', 'date +%s') | int }}"
+        last_repair: "{{ (state_raw.stdout | from_json).get(state_key, 0) | int }}"
+
+    - name: Decide
+      ansible.builtin.set_fact:
+        decision: >-
+          {{ 'self-recovered' if unit_active == 'active'
+             else 'report' if cls.action == 'report'
+             else 'rate-limited' if (now_epoch | int) - (last_repair | int) < rate_limit_seconds
+             else 'repair' }}
+
+    - name: Repair
+      when: decision == 'repair'
+      block:
+        - name: Restart dependencies first
+          ansible.builtin.include_tasks: tasks/guest_cmd.yml
+          vars:
+            gc_cmd: "{% for d in cls.dependencies %}systemctl reset-failed {{ d | quote }} 2>/dev/null; systemctl restart {{ d | quote }} && {% endfor %}true"
+          when: cls.action == 'restart_dependencies'
+
+        - name: Re-create runtime directories
+          ansible.builtin.include_tasks: tasks/guest_cmd.yml
+          vars:
+            gc_cmd: "systemd-tmpfiles --create"
+          when: cls.action == 'tmpfiles_and_restart'
+
+        - name: Re-trigger mount
+          ansible.builtin.include_tasks: tasks/guest_cmd.yml
+          vars:
+            gc_cmd: >-
+              systemctl reset-failed {{ unit | quote }};
+              w=$(systemctl show -p Where --value {{ unit | quote }});
+              if systemctl list-unit-files "${w#/}.automount" >/dev/null 2>&1 || [ -n "$(systemctl show -p Triggers --value {{ unit | quote }})" ];
+              then ls "$w" >/dev/null; else systemctl start {{ unit | quote }}; fi
+          when: cls.action == 'retrigger_mount'
+
+        - name: Reset and restart the unit
+          ansible.builtin.include_tasks: tasks/guest_cmd.yml
+          vars:
+            gc_cmd: "systemctl reset-failed {{ unit | quote }}; systemctl restart {{ unit | quote }}"
+          when: cls.action in ['reset_and_restart', 'restart_once', 'tmpfiles_and_restart', 'restart_dependencies']
+
+        - name: Settle
+          ansible.builtin.pause:
+            seconds: 10
+
+        - name: Verify
+          ansible.builtin.include_tasks: tasks/guest_cmd.yml
+          vars:
+            gc_cmd: "systemctl is-active {{ unit | quote }}"
+
+        - name: Repair outcome
+          ansible.builtin.set_fact:
+            repaired: "{{ gc.stdout | trim == 'active' }}"
+
+        - name: Update rate-limit state (atomic)
+          ansible.builtin.copy:
+            dest: "{{ state_file }}"
+            content: "{{ (state_raw.stdout | from_json) | combine({state_key: now_epoch | int}) | to_nice_json }}\n"
+            mode: "0600"
+          delegate_to: "{{ state_host }}"
+
+    - name: Append event (flock-serialised JSON line)
+      ansible.builtin.shell: |
+        set -eu
+        mkdir -p {{ events_file | dirname }}
+        exec 9>>{{ events_file }}.lock
+        flock -w 30 9
+        printf '%s\n' {{ event | to_json | quote }} >> {{ events_file }}
+      vars:
+        event:
+          ts: "{{ lookup('ansible.builtin.pipe', 'date -Is') }}"
+          change_id: CHG-FLEET-UNIT-HEALTH-001
+          host: "{{ inventory_hostname }}"
+          unit: "{{ unit }}"
+          result: "{{ unit_result_now }}"
+          signature: "{{ cls.id }}"
+          action: "{{ cls.action }}"
+          decision: "{{ decision }}"
+          repaired: "{{ repaired | default(none) }}"
+          journal_tail: "{{ unit_journal.split('\n')[-8:] | join('\n') }}"
+      delegate_to: "{{ state_host }}"
+      changed_when: true
+
+    - name: Needs a human?
+      ansible.builtin.fail:
+        msg: >-
+          NEEDS HUMAN: {{ inventory_hostname }} {{ unit }} signature={{ cls.id }} decision={{ decision }}
+          repaired={{ repaired | default('n/a') }} -- {{ cls.why }}
+      when: decision in ['report', 'rate-limited'] or (decision == 'repair' and not (repaired | bool))

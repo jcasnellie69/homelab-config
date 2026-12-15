@@ -1,0 +1,57 @@
+# D121526 | CHG-FLEET-UNIT-HEALTH-001 | PVE guest swimlanes for unit-health automation | JC | alpha + all guests
+#
+# Swimlanes (single PVE node alpha -> lanes by guest class):
+#   pve_host   : the Proxmox host itself (SSH)
+#   lxc_unpriv : unprivileged containers, reached via `pct exec` on alpha
+#                (community.proxmox.proxmox_pct_remote) -- no per-guest SSH keys
+#   lxc_priv   : privileged containers (none since CT 409 was returned to unprivileged)
+#   vm_ssh     : VMs reachable by SSH key
+#   vm_agent   : VMs reached only through the QEMU guest agent from alpha
+#                (tasks delegate to alpha and use `qm guest exec`)
+# Host names are prefixed ct<vmid>-/vm<vmid>- to avoid clashing with generated.yml.
+all:
+  children:
+    pve_host:
+      hosts:
+        alpha:
+          ansible_host: 192.168.4.10
+          ansible_user: root
+          pve_guest_class: host
+    lxc_unpriv:
+      vars:
+        ansible_connection: community.proxmox.proxmox_pct_remote
+        ansible_host: 192.168.4.10
+        ansible_user: root
+        pve_guest_class: lxc_unpriv
+      hosts:
+        ct100-pdm: {proxmox_vmid: 100}
+        ct103-scanopy: {proxmox_vmid: 103}
+        ct104-pve-exporter: {proxmox_vmid: 104}
+        ct106-homepage: {proxmox_vmid: 106}
+        ct108-watchyourlan: {proxmox_vmid: 108}
+        ct110-ntrop: {proxmox_vmid: 110}
+        ct112-turnkey-core: {proxmox_vmid: 112}
+        ct200-netbox: {proxmox_vmid: 200}
+        ct203-prometheus: {proxmox_vmid: 203}
+        ct409-pve-ansible: {proxmox_vmid: 409}
+    lxc_priv:
+      hosts: {}
+    vm_ssh:
+      vars:
+        ansible_user: root
+        pve_guest_class: vm
+      hosts:
+        vm109-docker: {ansible_host: 192.168.4.76, proxmox_vmid: 109}
+    vm_agent:
+      vars:
+        pve_guest_class: vm
+        ansible_connection: local
+        guest_exec_via: alpha
+      hosts:
+        vm101-fileserver: {proxmox_vmid: 101, guest_ip: 192.168.4.60}
+    pve_guests:
+      children:
+        lxc_unpriv:
+        lxc_priv:
+        vm_ssh:
+        vm_agent:

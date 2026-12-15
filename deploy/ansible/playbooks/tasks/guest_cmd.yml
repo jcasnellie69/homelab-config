@@ -1,0 +1,31 @@
+---
+# D121526 | CHG-FLEET-UNIT-HEALTH-001 | run one shell command on any guest class | JC | all guests
+# Input:  gc_cmd (string, run with /bin/sh -c)
+# Output: fact gc = {rc, stdout}
+# CTs/VMs-with-SSH/host: run directly. vm_agent: delegate to alpha, `qm guest exec`.
+- name: "Guest command (direct): {{ gc_cmd | truncate(60) }}"
+  ansible.builtin.command:
+    argv: [/bin/sh, -c, "{{ gc_cmd }}"]
+  register: gc_direct
+  changed_when: false
+  failed_when: false
+  when: guest_exec_via is not defined
+
+- name: "Guest command (guest agent): {{ gc_cmd | truncate(60) }}"
+  ansible.builtin.shell: |
+    set -o pipefail
+    qm guest exec {{ proxmox_vmid }} --timeout 120 -- /bin/sh -c {{ gc_cmd | quote }} |
+      python3 -c 'import json,sys; d=json.load(sys.stdin); sys.stdout.write(d.get("out-data","")); sys.exit(d.get("exitcode",1))'
+  args:
+    executable: /bin/bash
+  delegate_to: "{{ guest_exec_via | default(inventory_hostname) }}"
+  register: gc_agent
+  changed_when: false
+  failed_when: false
+  when: guest_exec_via is defined
+
+- name: Normalise guest command result
+  ansible.builtin.set_fact:
+    gc:
+      rc: "{{ (gc_agent if guest_exec_via is defined else gc_direct).rc }}"
+      stdout: "{{ (gc_agent if guest_exec_via is defined else gc_direct).stdout | default('') }}"
