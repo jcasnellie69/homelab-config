@@ -62,7 +62,8 @@
           TEMPLATE_ID={{ fleet_ids.templates['remediate-unit'] }}
           TOKEN={{ lookup('ansible.builtin.file', notify_token_file) }}
           INVENTORY_HOST={{ inventory_hostname }}
-          DEBOUNCE=300
+          # = remediation rate limit: notifying more often per unit only adds red tasks
+          DEBOUNCE=3600
   tasks:
     # ---- direct (CTs via pct exec, SSH hosts) ----
     - name: Install hook files (direct)

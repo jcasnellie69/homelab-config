@@ -67,3 +67,46 @@ Append-only. Newest last. One entry per change-ID per session (LANES.md §5).
 - Supersedes `wip/CHG-NFS-PERSIST-001`, whose ordering was circular. That
   branch was not touched.
 - Runbook: `docs/runbooks/fleet-unit-health.md`.
+
+---
+
+## 2026-12-15 (later) — CHG-FLEET-UNIT-HEALTH-001 — extended to all three cluster nodes
+
+**What moved**
+
+- The original ask said "all nodes and containers", but the first pass covered
+  only alpha. Added charlie (.30: CT 115 Pi-hole, VM 102 Home Assistant) and
+  pve (.249: CT 10443 Scrypted) to the inventory, the audit and the OnFailure
+  hook. HAOS gets the audit only, because its root is read-only.
+- Semaphore SSH key trusted on charlie and pve (`from="192.168.4.52"`).
+  `authorized_keys` was backed up first.
+- CT 409 rootfs grown from 44G to 64G.
+- Audit:
+  - new checks for disk/inode usage, thin pools on every node, and restart
+    loops
+  - a portable disk probe
+  - per-mount thresholds (NVR storage 95%)
+- Notifier debounce raised from 300 s to 3600 s, the same as the repair rate
+  limit, so report-only failures can't create a red task every 5 minutes.
+- `apt-get clean` on CT 103, CT 200 (14G freed), CT 203 and VM 101. All four
+  are now under 85%.
+
+**NEEDS HUMAN (audit stays red until resolved)**
+
+- **pve `netifyd`:** restart loop, 74,995 restarts. `/etc/netifyd.conf`
+  (CR-0019) points at `profiles.d/10-default.conf`; the v5 package shipped
+  only `00-default.conf`. Not auto-fixed: restarting the agent with the stock
+  profile could start sending flow data out through its cloud/HTTP sinks.
+  Decide whether it runs, and with which profile.
+- **CT 200 `loki`:** restart loop, 108,117 restarts. The package was upgraded
+  to 3.7.8, but `/etc/loki/config.yml` still uses the 2.x `shared_store` key.
+  The config needs migrating (schema/storage choices).
+- **CT 115 Pi-hole:** `networking.service` fails at every boot, because
+  `host-managed=1` and a static eth0 stanza both assign the address. Owned by
+  the IPv6/network session; a note is on the Notion page "Home Network &
+  Proxmox IP Setup — Dec 2026 Recovery".
+
+**Next session must know**
+
+- The apt cache will grow back. Capping it (along with the journald and
+  netdata caches) belongs in the proposed guest baseline playbook.

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # D121526 | CHG-FLEET-UNIT-HEALTH-001 | systemd OnFailure -> Semaphore remediate-unit task | JC | all guests
+# D121526T0950 | CHG-FLEET-UNIT-HEALTH-001 | default debounce 3600 s (= repair rate limit) | JC | all nodes + guests
 """Called by unit-failure-notify@<unit>.service when <unit> fails (OnFailure=).
 
 Posts {target_host, unit, unit_result} to the Semaphore API, which runs
@@ -39,7 +40,7 @@ def main():
             last = float(open(key).read())
         except (OSError, ValueError):
             last = 0.0
-        if now - last < int(cfg.get("DEBOUNCE", "300")):
+        if now - last < int(cfg.get("DEBOUNCE", "3600")):
             log(f"debounced {unit}")
             return 0
         with open(key, "w") as fh:

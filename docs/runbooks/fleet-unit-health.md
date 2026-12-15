@@ -1,8 +1,17 @@
 <!-- D121526T0830 | CHG-FLEET-UNIT-HEALTH-001 | fleet unit health + event-driven repair runbook | JC | alpha + all guests -->
+<!-- D121526T1000 | CHG-FLEET-UNIT-HEALTH-001 | all three cluster nodes; restart-loop check; hourly debounce | JC | alpha, charlie, pve -->
 # Fleet unit health and event-driven repair
 
-Covers the Proxmox host `alpha` and every guest on it. Any systemd service or
-mount that fails anywhere is reported to Semaphore within seconds. A bounded,
+Covers all three cluster nodes and every guest on them:
+- `alpha` (192.168.4.10)
+- `charlie` (.30): Pi-hole CT 115, Home Assistant VM 102
+- `pve` (.249): Scrypted CT 10443
+
+When guests or nodes are added, re-check with `pvecm nodes` and
+`pvesh get /cluster/resources`; the audit covers only what
+`inventory/pve-guests.yml` lists.
+
+Any systemd service or mount that fails anywhere is reported to Semaphore within seconds. A bounded,
 allowlisted repair is attempted at most once per hour per unit, and every
 outcome is logged. Anything the catalog doesn't cover goes to a human, never a
 guess.
@@ -11,7 +20,7 @@ guess.
 
 ```mermaid
 flowchart LR
-  F[unit enters failed state<br/>any service or mount, any host] -->|OnFailure=| N[unit-failure-notify@unit<br/>debounce 300 s, never fails]
+  F[unit enters failed state<br/>any service or mount, any host] -->|OnFailure=| N[unit-failure-notify@unit<br/>debounce 3600 s, never fails]
   N -->|POST /api/project/2/tasks<br/>task_runner token| S[Semaphore CT 409<br/>template remediate-unit]
   S --> R[remediate-unit.yml]
   R --> Q{still failed?}
@@ -50,8 +59,10 @@ at.
 | Host NFS boot ordering | `deploy/ansible/playbooks/fileserver-mount-hardening.yml` |
 
 Containers are reached with `community.proxmox.proxmox_pct_remote` (SSH to
-alpha, then `pct exec`). VM 101 is reached through its QEMU guest agent from
-alpha. No guest needs an SSH key of its own.
+their own node, then `pct exec`). VMs 101 and 102 are reached through their QEMU
+guest agent from their node. No guest needs an SSH key of its own. Home
+Assistant OS (VM 102) is audited but gets no hook: its root filesystem is a
+read-only image (group `hook_unsupported`).
 
 ## Semaphore (CT 409, project `fleet-remediation`)
 
@@ -75,7 +86,19 @@ alpha. No guest needs an SSH key of its own.
 
   `fleet-ids.json` holds the project and template ids. It contains no
   secrets.
-- The SSH key is accepted on alpha and vm109 only `from="192.168.4.52"`.
+- The SSH key is accepted on alpha, charlie, pve and vm109, only `from="192.168.4.52"`.
+
+## Audit checks
+
+| Check | What it flags |
+|---|---|
+| failed units | `systemctl --failed` on every node and guest |
+| restart loops | services stuck in `auto-restart`. They never reach "failed", so OnFailure fires but the failed-unit check misses them. On 2026-12-15, pve netifyd had restarted 74,995 times and CT 200 loki 108,117 times. |
+| unmapped owners | unowned core system paths: the UID-shift signature |
+| disk / inodes | writable local filesystems at or above 85%, or above a per-mount `disk_threshold_overrides` value (the Scrypted NVR mounts use 95%) |
+| thin pools | LVM thin-pool data or metadata at or above 85%, on every node |
+| CT privilege / bind mounts | privilege flag vs rootfs owner; `/mnt/fileserver` bind sources not on NFS |
+| blind spots | a reachable host returning no disk data, or a node returning no host-side results |
 
 ## Catalog: what is auto-repaired
 

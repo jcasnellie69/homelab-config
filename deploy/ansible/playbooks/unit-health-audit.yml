@@ -11,6 +11,7 @@
 #
 # Checks:
 #   failed_units       systemctl --failed on host + every guest
+#   restart_loop       services stuck in auto-restart (never reach 'failed'; pve netifyd hit 74,995 restarts)
 #   unmapped_owners    core system paths (/etc,/usr,/var,/run + children) with no owner (UID-shift)
 #   ct_priv_mismatch   each node: CT privilege flag vs host-side owner of its /etc
 #   bind_unmounted     each node: CT bind-mount sources under /mnt/fileserver not on NFS
@@ -34,6 +35,15 @@
       ansible.builtin.set_fact:
         audit_failed: "{{ gc.stdout.split('\n') | map('trim') | select | list }}"
         audit_reachable: "{{ gc.rc | int == 0 }}"
+
+    - name: Services in a restart loop
+      ansible.builtin.include_tasks: tasks/guest_cmd.yml
+      vars:
+        gc_cmd: "systemctl list-units --type=service --all --no-legend --plain --full | awk '$4 == \"auto-restart\" {print $1}'"
+
+    - name: Keep restart loops
+      ansible.builtin.set_fact:
+        audit_restart_loop: "{{ gc.stdout.split('\n') | map('trim') | select | list }}"
 
     # UID-shift signature only: unowned *core* system paths. Tarball-extracted
     # binaries (uid 1001), container layers and npm caches are normal and ignored,
@@ -140,6 +150,7 @@
                'class': hostvars[item].pve_guest_class | default('?'),
                'reachable': hostvars[item].audit_reachable | default(false),
                'failed_units': hostvars[item].audit_failed | default(['<unreachable>']),
+               'restart_loop': hostvars[item].audit_restart_loop | default([]),
                'unmapped_owners': hostvars[item].audit_nouser | default(-1),
                'disk': hostvars[item].audit_disk | default([]),
                'disk_full': hostvars[item].audit_disk_full | default([])}}) }}
@@ -161,6 +172,7 @@
       ansible.builtin.set_fact:
         anomalies: >-
           {{ (report.hosts.values() | map(attribute='failed_units') | map('length') | sum)
+             + (report.hosts.values() | map(attribute='restart_loop') | map('length') | sum)
              + (report.hosts.values() | selectattr('unmapped_owners', '>', 0) | list | length)
              + (report.hosts.values() | rejectattr('reachable') | list | length)
              + (report.hosts.values() | map(attribute='disk_full') | map('length') | sum)
@@ -185,13 +197,15 @@
 
           Anomalies: **{{ anomalies }}**
 
-          | Host | Class | Reachable | Failed units | Unmapped owners | Fullest disk | Over {{ threshold }}% |
-          |---|---|---|---|---|---|---|
+          | Host | Class | Reachable | Failed units | Restart loops | Unmapped owners | Fullest disk | Over {{ threshold }}% |
+          |---|---|---|---|---|---|---|---|
           {% for h, v in report.hosts | dictsort %}
           {% set top = v.disk | sort(attribute='pct', reverse=true) | first | default({}) %}
           {% set fullest = (top.mount ~ ' ' ~ top.pct ~ '%') if top else '?' %}
           {% set over = v.disk_full | map(attribute='mount') | join(', ') or '—' %}
-          | {{ h }} | {{ v.class }} | {{ v.reachable }} | {{ v.failed_units | join(', ') or '—' }} | {{ v.unmapped_owners }} | {{ fullest }} | {{ over }} |
+          {% set failed = v.failed_units | join(', ') or '—' %}
+          {% set loops = v.restart_loop | join(', ') or '—' %}
+          | {{ h }} | {{ v.class }} | {{ v.reachable }} | {{ failed }} | {{ loops }} | {{ v.unmapped_owners }} | {{ fullest }} | {{ over }} |
           {% endfor %}
 
           Thin pools: {% for t in report.thinpools %}{{ t.pool }} data {{ t.data_pct }}% meta {{ t.meta_pct }}%{{ '; ' if not loop.last }}{% endfor %}
