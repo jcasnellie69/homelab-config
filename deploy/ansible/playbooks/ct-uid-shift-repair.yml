@@ -1,0 +1,74 @@
+---
+# D121526 | CHG-FLEET-UNIT-HEALTH-001 | launch offline UID-shift repair of an LXC (return to unprivileged) | JC | alpha (pve host)
+#
+# The repair stops the target CT. When the target is the Ansible control node
+# itself (CT 409), this play cannot wait for the result: it installs the
+# committed script and launches it as a transient systemd unit on alpha, which
+# survives the control node going down. Re-run with `-t verify` after the CT is
+# back to read the summary.
+#
+# Guarded: requires -e confirm_uid_shift=<vmid> and a finished vzdump < 24h old
+# (the script itself refuses otherwise).
+#
+#   ansible-playbook playbooks/ct-uid-shift-repair.yml -e target_vmid=409 -e confirm_uid_shift=409
+#   ansible-playbook playbooks/ct-uid-shift-repair.yml -e target_vmid=409 -t verify
+
+- name: Repair LXC UID shift
+  hosts: alpha
+  gather_facts: false
+  vars:
+    target_vmid: 409
+    script_dest: /usr/local/sbin/ct_uid_shift_repair.py
+    log_dir: /var/log/chg-fleet-unit-health
+  tasks:
+    - name: Require explicit confirmation for this vmid
+      ansible.builtin.assert:
+        that: (confirm_uid_shift | default('') | string) == (target_vmid | string)
+        fail_msg: "Pass -e confirm_uid_shift={{ target_vmid }} to run the offline repair"
+      tags: [launch]
+
+    - name: Install repair script
+      ansible.builtin.copy:
+        src: ../../../scripts/hc/ct_uid_shift_repair.py
+        dest: "{{ script_dest }}"
+        mode: "0750"
+        backup: true
+      tags: [launch]
+
+    - name: Preflight dry-run (backup check + counts, no mutation)
+      ansible.builtin.command: "{{ script_dest }} --vmid {{ target_vmid }} --dry-run --log-dir {{ log_dir }}"
+      register: dry
+      changed_when: false
+      tags: [launch]
+
+    - name: Show preflight counters
+      ansible.builtin.debug:
+        msg: "{{ (dry.stdout[dry.stdout.find('\n{') + 1:] | from_json).counters }}"
+      tags: [launch]
+
+    - name: Launch repair as a transient unit (survives control-node shutdown)
+      ansible.builtin.command: >-
+        systemd-run --unit=chg-ct-uid-shift-{{ target_vmid }} --collect
+        --description="CHG-FLEET-UNIT-HEALTH-001 UID-shift repair CT {{ target_vmid }}"
+        {{ script_dest }} --vmid {{ target_vmid }} --log-dir {{ log_dir }}
+      changed_when: true
+      tags: [launch]
+
+    - name: Read latest repair summary
+      ansible.builtin.shell: |
+        set -o pipefail
+        f=$(ls -t {{ log_dir }}/uid-shift-ct{{ target_vmid }}-*.summary.json | head -1)
+        cat "$f"
+      args:
+        executable: /bin/bash
+      register: summary
+      changed_when: false
+      tags: [never, verify]
+
+    - name: Assert repair result
+      ansible.builtin.assert:
+        that:
+          - (summary.stdout | from_json).mode == 'apply'
+          - (summary.stdout | from_json).result == 'ok'
+        fail_msg: "{{ summary.stdout }}"
+      tags: [never, verify]

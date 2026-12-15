@@ -1,0 +1,244 @@
+---
+# D121526 | CHG-FLEET-UNIT-HEALTH-001 | fileserver NFS: reconcile stranded writes, automount, boot order, CT409 guard, export ACLs | JC | alpha + VM101
+#
+# Problem: alpha mounts NFS exports served by VM 101 -- a guest of alpha itself.
+# At host boot the fstab mounts run before VM 101 is up, time out, and CT 409's
+# mp0/mp1 bind the *empty local directories*. Writes since then (Jul/Aug/Dec)
+# landed on alpha's local disk instead of the fileserver.
+#
+# Supersedes CHG-NFS-PERSIST-001's pve-guests ordering drop-in: ordering
+# pve-guests After= the NFS mounts is circular (pve-guests is what starts VM 101),
+# so mounts always time out first. Design here:
+#   * reconcile stranded local files into the export (no overwrite of newer files)
+#   * fstab entries become x-systemd.automount (mount on first access, no boot race)
+#   * VM 101 starts first (order=1, up=60); CT 409 after (order=2)
+#   * CT 409 pre-start hookscript waits for the mounts and refuses to bind empty dirs
+#   * VM 101 export ACLs let an unprivileged CT 409 (root = uid 100000) write hc/
+#
+# Idempotent; safe to re-run.
+
+- name: Harden fileserver NFS mounts on alpha
+  hosts: alpha
+  gather_facts: false
+  vars:
+    chg_id: CHG-FLEET-UNIT-HEALTH-001
+    nfs_server: "192.168.4.60"
+    fileserver_vmid: 101
+    consumer_ctid: 409
+    unpriv_root_uid: 100000
+    backup_dir: /root/chg-fleet-backups
+    nfs_opts: "_netdev,nofail,x-systemd.automount,x-systemd.mount-timeout=30,x-systemd.idle-timeout=0"
+    nfs_exports:
+      - mount_path: /mnt/fileserver/artifacts
+        src_path: /srv/artifacts
+        unit: mnt-fileserver-artifacts
+        acl: "rwX"
+        acl_path: /srv/artifacts/hc
+      - mount_path: /mnt/fileserver/homelab-config
+        src_path: /srv/homelab-config
+        unit: mnt-fileserver-homelab\x2dconfig
+        acl: "rX"
+        acl_path: /srv/homelab-config
+    hookscript: /var/lib/vz/snippets/ct409-require-nfs.sh
+
+  tasks:
+    - name: Timestamp for backups
+      ansible.builtin.set_fact:
+        chg_ts: "{{ lookup('ansible.builtin.pipe', 'date +D%m%d%yT%H%M') }}"
+
+    - name: Ensure backup directory exists
+      ansible.builtin.file:
+        path: "{{ backup_dir }}"
+        state: directory
+        mode: "0700"
+
+    # ---------- 1. reconcile stranded local writes ----------
+    - name: Check whether each path is already an NFS mount
+      ansible.builtin.command: "findmnt --noheadings --output FSTYPE --mountpoint {{ item.mount_path }}"
+      loop: "{{ nfs_exports }}"
+      loop_control:
+        label: "{{ item.mount_path }}"
+      register: fs_before
+      changed_when: false
+      failed_when: false
+
+    - name: Reconcile local (unmounted) contents into the export
+      when: "'nfs' not in item.stdout and 'autofs' not in item.stdout"
+      loop: "{{ fs_before.results }}"
+      loop_control:
+        label: "{{ item.item.mount_path }}"
+      ansible.builtin.shell: |
+        set -euo pipefail
+        src="{{ item.item.mount_path }}"
+        stage="/run/chg-fleet-nfs/$(basename "$src")"
+        if [ -z "$(find "$src" -mindepth 1 -print -quit)" ]; then echo "EMPTY"; exit 0; fi
+        tar -C "$(dirname "$src")" -czf "{{ backup_dir }}/local-$(basename "$src")-{{ chg_ts }}.tgz" "$(basename "$src")"
+        mkdir -p "$stage"
+        mountpoint -q "$stage" || mount -t nfs4 "{{ nfs_server }}:{{ item.item.src_path }}" "$stage"
+        # -u: never overwrite a file that is newer on the export; local copies are kept (logs)
+        rsync -a -u --itemize-changes "$src/" "$stage/" | tee "{{ backup_dir }}/reconcile-$(basename "$src")-{{ chg_ts }}.log"
+        umount "$stage"
+        echo "RECONCILED"
+      args:
+        executable: /bin/bash
+      register: reconcile
+      changed_when: "'RECONCILED' in reconcile.stdout"
+
+    # ---------- 2. automount fstab ----------
+    - name: Back up fstab before editing
+      ansible.builtin.copy:
+        src: /etc/fstab
+        dest: "{{ backup_dir }}/fstab.{{ chg_ts }}"
+        remote_src: true
+        mode: "0600"
+      changed_when: false
+
+    - name: Fstab entries use automount (no boot race with VM 101)
+      ansible.posix.mount:
+        path: "{{ item.mount_path }}"
+        src: "{{ nfs_server }}:{{ item.src_path }}"
+        fstype: nfs4
+        opts: "{{ nfs_opts }}"
+        state: present
+      loop: "{{ nfs_exports }}"
+      loop_control:
+        label: "{{ item.mount_path }}"
+      register: fstab_edit
+
+    - name: Neutralise the circular pve-guests drop-in from CHG-NFS-PERSIST-001 (backup kept)
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/pve-guests.service.d/10-fileserver-mounts.conf
+        mode: "0644"
+        backup: true
+        content: |
+          # D121526 | {{ chg_id }} | supersede CHG-NFS-PERSIST-001 ordering | JC | alpha
+          # Intentionally empty. Ordering pve-guests.service after the fileserver
+          # NFS mounts is circular: pve-guests starts VM 101, which serves them.
+          # Replaced by fstab x-systemd.automount + VM 101 startup order=1 +
+          # CT 409 pre-start hookscript ({{ hookscript }}).
+      register: dropin
+
+    - name: Reload systemd
+      ansible.builtin.systemd_service:
+        daemon_reload: true
+      when: fstab_edit.changed or dropin.changed
+
+    - name: Clear failed state of the old mount units
+      ansible.builtin.command: "systemctl reset-failed {{ item.unit }}.mount"
+      loop: "{{ nfs_exports }}"
+      loop_control:
+        label: "{{ item.unit }}"
+      changed_when: false
+      failed_when: false
+
+    - name: Automount units are active
+      ansible.builtin.systemd_service:
+        name: "{{ item.unit }}.automount"
+        state: started
+      loop: "{{ nfs_exports }}"
+      loop_control:
+        label: "{{ item.unit }}"
+
+    - name: Trigger and verify the NFS mounts
+      ansible.builtin.shell: >-
+        set -o pipefail; ls {{ item.mount_path }} >/dev/null &&
+        findmnt --noheadings --output FSTYPE --mountpoint {{ item.mount_path }} | tail -1
+      args:
+        executable: /bin/bash
+      loop: "{{ nfs_exports }}"
+      loop_control:
+        label: "{{ item.mount_path }}"
+      register: fs_after
+      changed_when: false
+      failed_when: "'nfs' not in fs_after.stdout"
+
+    # ---------- 3. boot order ----------
+    - name: Read current startup settings
+      ansible.builtin.shell: |
+        set -o pipefail
+        qm config {{ fileserver_vmid }} | sed -n 's/^startup: //p'
+        echo ---
+        pct config {{ consumer_ctid }} | sed -n 's/^startup: //p'
+      args:
+        executable: /bin/bash
+      register: startup_now
+      changed_when: false
+
+    - name: VM 101 (fileserver) starts first
+      ansible.builtin.command: "qm set {{ fileserver_vmid }} --startup order=1,up=60"
+      when: "'order=1,up=60' not in startup_now.stdout.split('---')[0]"
+      changed_when: true
+
+    - name: CT 409 starts after the fileserver
+      ansible.builtin.command: "pct set {{ consumer_ctid }} --startup order=2"
+      when: "'order=2' not in startup_now.stdout.split('---')[1]"
+      changed_when: true
+
+    # ---------- 4. CT 409 pre-start guard ----------
+    - name: Storage 'local' allows snippets
+      ansible.builtin.shell: |
+        cur=$(awk '/^dir: local$/{f=1;next} f&&/^\s*content/{print $2; exit}' /etc/pve/storage.cfg)
+        case ",$cur," in *,snippets,*) echo OK;; *) pvesm set local --content "$cur,snippets" && echo CHANGED;; esac
+      register: snip
+      changed_when: "'CHANGED' in snip.stdout"
+
+    - name: Snippets directory exists
+      ansible.builtin.file:
+        path: "{{ hookscript | dirname }}"
+        state: directory
+        mode: "0755"
+
+    - name: Install CT 409 hookscript
+      ansible.builtin.copy:
+        dest: "{{ hookscript }}"
+        mode: "0755"
+        content: |
+          #!/bin/bash
+          # D121526 | {{ chg_id }} | refuse to start CT {{ consumer_ctid }} on unmounted bind sources | JC | alpha
+          # Proxmox hookscript: $1=vmid $2=phase. Waits up to 180s for the
+          # fileserver NFS mounts (automount is triggered by access).
+          [ "$2" = "pre-start" ] || exit 0
+          for i in $(seq 1 36); do
+            ok=1
+            for p in {% for e in nfs_exports %}{{ e.mount_path }} {% endfor %}; do
+              ls "$p" >/dev/null 2>&1
+              findmnt --noheadings --output FSTYPE --mountpoint "$p" | grep -q nfs || ok=0
+            done
+            [ $ok = 1 ] && { logger -t ct{{ consumer_ctid }}-hook "fileserver mounts present"; exit 0; }
+            sleep 5
+          done
+          logger -t ct{{ consumer_ctid }}-hook "REFUSING start: fileserver NFS mounts absent (would bind empty dirs)"
+          echo "fileserver NFS mounts absent; refusing to start CT {{ consumer_ctid }}" >&2
+          exit 1
+
+    - name: Attach hookscript to CT 409
+      ansible.builtin.shell: |
+        set -o pipefail
+        pct config {{ consumer_ctid }} | grep -q '^hookscript: local:snippets/{{ hookscript | basename }}$' && echo OK && exit 0
+        pct set {{ consumer_ctid }} --hookscript local:snippets/{{ hookscript | basename }} && echo CHANGED
+      args:
+        executable: /bin/bash
+      register: hook
+      changed_when: "'CHANGED' in hook.stdout"
+
+    # ---------- 5. export ACLs on VM 101 (via guest agent) ----------
+    - name: Grant unprivileged CT root access on the exports
+      ansible.builtin.shell: |
+        set -euo pipefail
+        ge() {
+          r=$(qm guest exec {{ fileserver_vmid }} --timeout 120 -- "$@")
+          echo "$r"
+          echo "$r" | python3 -c 'import json,sys; sys.exit(json.load(sys.stdin).get("exitcode", 1))'
+        }
+        out=$(ge getfacl -p {{ item.acl_path }})
+        if echo "$out" | grep -q "user:{{ unpriv_root_uid }}:"; then echo OK; exit 0; fi
+        ge setfacl -R -m u:{{ unpriv_root_uid }}:{{ item.acl }},g:{{ unpriv_root_uid }}:{{ item.acl }} {{ item.acl_path }} >/dev/null
+        ge find {{ item.acl_path }} -type d -exec setfacl -d -m u:{{ unpriv_root_uid }}:{{ item.acl }},g:{{ unpriv_root_uid }}:{{ item.acl }} {} + >/dev/null
+        echo CHANGED
+      args:
+        executable: /bin/bash
+      loop: "{{ nfs_exports }}"
+      loop_control:
+        label: "{{ item.acl_path }}"
+      register: acl
+      changed_when: "'CHANGED' in acl.stdout"
