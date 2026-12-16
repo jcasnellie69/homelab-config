@@ -2,6 +2,8 @@
 
 D070726 | CHG-REPO-HEALTH-LAND-001 | add repo-level operating guidance during
 repo-health-curator landing | JC | ct409
+D120526 | CHG-AGENTS-INVENTORY-001 | add agent-instruction sprawl awareness
+callout | JC | ct409
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
@@ -44,6 +46,27 @@ unrelated changes. A `.recycle/` directory also contains **nested separate
 git repositories** (its own `.git`, plus `.git` dirs inside
 `_pr8_clean/`/`_wt_pr8/`) — do not run recursive git operations across
 `.recycle/` without accounting for this.
+
+> **⚠ Agent-instruction sprawl (inventory D120526, CHG-AGENTS-INVENTORY-001).**
+> No root `AGENTS.md` exists, so no tool reads one today. Current files:
+> - `CLAUDE.md`: authoritative standing orders.
+> - `.github/copilot-instructions.md`: stale, names `/srv/homelab-config` as
+>   the source of truth (see issue #195).
+> - `.github/AGENTS.md`: example agent definitions only; wrong location for
+>   the standard.
+> - `.recycle/AGENTS.md` and its identical "Copy #1": 311-line Jules-era ruleset.
+> - `.recycle/_wt_pr8/.github/copilot-instructions.md`: leftover from the
+>   abandoned PR #8 worktree.
+>
+> `.recycle/.agents/skills/easeus-skills/AGENTS.md` is third-party; ignore it.
+> `network-inventory` has its own files, not listed here.
+>
+> `.recycle/` (~860 MB, ~57k files) holds runaway "Copy #N of …" duplicates,
+> up to 66 per file. All checked copies are byte-identical to the original:
+> treat the original as canonical, and never delete anything (standing order).
+>
+> Target: one root `AGENTS.md` (the common standard), consolidated
+> deliberately rather than in passing.
 
 ## Repository Health Curator subsystem
 

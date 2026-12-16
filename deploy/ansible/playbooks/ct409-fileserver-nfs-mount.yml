@@ -1,0 +1,203 @@
+---
+# D120526 | CHG-CT409-NFS-SRV-001 | mount fileserver /srv NFS on alpha, bind into CT409 for VS Code Remote-SSH workspace | JC | alpha+ct409
+# D120526 | CHG-CT409-NFS-SRV-001 | add u:100000 ACL grant (prior CT106 fix) and CT write test | JC | alpha+ct409+fileserver
+# D120526 | CHG-CT409-NFS-SRV-001 | add reminder callouts: fstab comment on alpha, CT409 Notes in PVE UI | JC | alpha+ct409
+#
+# Why on alpha and not inside CT409: CT409 is unprivileged, and NFS mounts from
+# inside it already failed ("mount.nfs: not installed setuid", see
+# artifacts/hc/2026-05-28-opnsense-readiness.md). The host mounts NFS and the
+# CT gets a bind mount point (pct set -mpN). Same pattern already proven for
+# CT106 (docs/mcp-filesystem-swimlane.md).
+#
+# Write permission: CT root is host uid 100000. The proven fix is a POSIX ACL
+# granting u:100000 rwx, NOT a chown (chowning to 100000 breaks ownership for
+# everything else on the share). For NFS the ACL must be set where the files
+# physically live, i.e. on the fileserver, so that step is delegated there and
+# is opt-in (-e fileserver_acl_grant=true) because alpha/CT409 have no SSH to
+# 192.168.4.60 today. Alternative: set it by hand on the fileserver:
+#   setfacl -R -m u:100000:rwX,d:u:100000:rwX /srv/<share>
+#
+# Usage (from CT409, deploy/ansible):
+#   ansible-playbook playbooks/ct409-fileserver-nfs-mount.yml
+#   ansible-playbook playbooks/ct409-fileserver-nfs-mount.yml -e fileserver_export=/srv/repos
+# A second run should report changed=0.
+- name: Mount fileserver /srv NFS export on alpha and bind it into CT409
+  hosts: alpha
+  gather_facts: false
+  vars:
+    fileserver_ip: 192.168.4.60
+    fileserver_export: /srv
+    nfs_fstype: nfs4
+    nfs_opts: rw,hard,noatime,_netdev,x-systemd.automount
+    host_mount: /mnt/fileserver/srv
+    ct_mount: /mnt/fileserver/srv
+    ctid: 409
+    ct_uid_offset: 100000
+    pve_node: alpha
+    callout_marker: "CHG-CT409-NFS-SRV-001"
+    fstab_callout: >-
+      # {{ callout_marker }}: {{ host_mount }} is NFS {{ fileserver_ip }}:{{ fileserver_export }},
+      bind-mounted into CT{{ ctid }}. Write access = ACL u:{{ ct_uid_offset }} on the fileserver, DO NOT chown.
+      Managed by deploy/ansible/playbooks/ct409-fileserver-nfs-mount.yml
+    ct_notes_callout: |-
+      ### ⚠ {{ callout_marker }} – fileserver NFS mount
+      - `{{ ct_mount }}` = NFS `{{ fileserver_ip }}:{{ fileserver_export }}`, mounted on **{{ pve_node }}** (fstab) and bound in as an `mpN` mount point
+      - Unprivileged CT: root = host uid {{ ct_uid_offset }}. Write access is an **ACL on the fileserver** (`setfacl -R -m u:{{ ct_uid_offset }}:rwX,d:u:{{ ct_uid_offset }}:rwX`). **Do not chown.**
+      - Managed by `deploy/ansible/playbooks/ct409-fileserver-nfs-mount.yml`
+    fileserver_acl_grant: false
+    # Path on the fileserver that backs fileserver_export.
+    fileserver_acl_path: "{{ fileserver_export }}"
+    ct_conf: "/etc/pve/lxc/{{ ctid }}.conf"
+
+  tasks:
+    - name: Fix one backup timestamp for this run (D<MMDDYY>T<HHMM>)
+      ansible.builtin.set_fact:
+        backup_stamp: "{{ lookup('ansible.builtin.pipe', 'date +D%m%d%yT%H%M') }}"
+
+    - name: Install NFS client on alpha
+      ansible.builtin.apt:
+        name: nfs-common
+        state: present
+
+    - name: List exports offered by the fileserver
+      ansible.builtin.command: "showmount -e {{ fileserver_ip }}"
+      register: showmount
+      changed_when: false
+
+    - name: Show exports
+      ansible.builtin.debug:
+        var: showmount.stdout_lines
+
+    - name: Require the requested export to be offered
+      ansible.builtin.assert:
+        that:
+          - showmount.stdout_lines[1:] | map('split') | map('first') | select('equalto', fileserver_export) | list | length > 0
+        fail_msg: >-
+          {{ fileserver_ip }} does not export {{ fileserver_export }}.
+          Re-run with -e fileserver_export=<one of the paths listed above>.
+
+    - name: Read current fstab
+      ansible.builtin.slurp:
+        src: /etc/fstab
+      register: fstab_raw
+
+    - name: Back up fstab before changing it (standing order)
+      ansible.builtin.copy:
+        src: /etc/fstab
+        dest: "/etc/fstab.{{ backup_stamp }}"
+        remote_src: true
+        mode: preserve
+      when: >-
+        (host_mount ~ ' ') not in (fstab_raw.content | b64decode)
+        or callout_marker not in (fstab_raw.content | b64decode)
+
+    - name: Mount the NFS export on alpha (persistent)
+      ansible.posix.mount:
+        src: "{{ fileserver_ip }}:{{ fileserver_export }}"
+        path: "{{ host_mount }}"
+        fstype: "{{ nfs_fstype }}"
+        opts: "{{ nfs_opts }}"
+        state: mounted
+
+    - name: Reminder comment above the fstab entry
+      ansible.builtin.lineinfile:
+        path: /etc/fstab
+        line: "{{ fstab_callout }}"
+        insertbefore: "^{{ (fileserver_ip ~ ':' ~ fileserver_export) | regex_escape }}\\s+{{ host_mount | regex_escape }}\\s"
+
+    - name: Grant CT root (host uid {{ ct_uid_offset }}) rwX on the share via ACL, on the fileserver (opt-in)
+      ansible.posix.acl:
+        path: "{{ fileserver_acl_path }}"
+        entity: "{{ ct_uid_offset }}"
+        etype: user
+        permissions: rwX
+        default: "{{ item }}"
+        recursive: true
+        state: present
+      loop: [false, true]
+      delegate_to: "{{ fileserver_ip }}"
+      when: fileserver_acl_grant | bool
+
+    - name: Read CT config
+      ansible.builtin.slurp:
+        src: "{{ ct_conf }}"
+      register: ct_conf_raw
+
+    - name: Work out existing mount points
+      ansible.builtin.set_fact:
+        ct_conf_text: "{{ ct_conf_raw.content | b64decode }}"
+        ct_mp_indexes: "{{ (ct_conf_raw.content | b64decode).split('\n') | select('match', '^mp\\d+:') | map('regex_replace', '^mp(\\d+):.*$', '\\1') | map('int') | list }}"
+
+    - name: Read CT Notes (description) as decoded text
+      ansible.builtin.command: "pvesh get /nodes/{{ pve_node }}/lxc/{{ ctid }}/config --output-format json"
+      register: ct_api_conf
+      changed_when: false
+
+    - name: Decide whether the bind mount and Notes callout are already configured
+      ansible.builtin.set_fact:
+        ct_bind_present: "{{ ct_conf_text is search('^mp\\d+: ' ~ (host_mount | regex_escape) ~ ',mp=' ~ (ct_mount | regex_escape) ~ '(,|$)', multiline=True) }}"
+        ct_next_mp: "{{ range(0, 256) | difference(ct_mp_indexes) | first }}"
+        ct_description: "{{ (ct_api_conf.stdout | from_json).description | default('') }}"
+
+    - name: Back up CT config before changing it (standing order)
+      ansible.builtin.copy:
+        src: "{{ ct_conf }}"
+        dest: "/root/{{ ctid }}.conf.{{ backup_stamp }}"
+        remote_src: true
+        mode: "0640"
+      when: not ct_bind_present or callout_marker not in ct_description
+
+    - name: Add bind mount point to CT
+      ansible.builtin.command: "pct set {{ ctid }} -mp{{ ct_next_mp }} {{ host_mount }},mp={{ ct_mount }}"
+      when: not ct_bind_present
+      changed_when: true
+
+    - name: Append reminder callout to CT Notes (shown on the PVE Summary page)
+      ansible.builtin.command:
+        argv:
+          - pct
+          - set
+          - "{{ ctid }}"
+          - --description
+          - "{{ ct_notes_callout if ct_description | length == 0 else (ct_description ~ '\n\n' ~ ct_notes_callout) }}"
+      when: callout_marker not in ct_description
+      changed_when: true
+
+    - name: Check the mount is visible inside the CT
+      ansible.builtin.command: "pct exec {{ ctid }} -- findmnt -n {{ ct_mount }}"
+      register: ct_findmnt
+      changed_when: false
+      failed_when: false
+
+    # No automatic reboot: this playbook normally runs FROM CT409, so rebooting
+    # it would kill the run (and briefly stop Semaphore). PVE hotplugs bind
+    # mounts on a running CT; if it did not, reboot by hand from alpha.
+    - name: Report when a reboot is still needed
+      ansible.builtin.debug:
+        msg: >-
+          {{ ct_mount }} is configured on CT {{ ctid }} but not mounted yet.
+          From alpha run: pct reboot {{ ctid }}  (briefly stops Semaphore)
+      when: ct_findmnt.rc != 0
+
+    - name: Show CT mount
+      ansible.builtin.debug:
+        var: ct_findmnt.stdout
+      when: ct_findmnt.rc == 0
+
+    - name: Write test from inside the CT
+      ansible.builtin.command: >-
+        pct exec {{ ctid }} -- sh -c
+        'f={{ ct_mount }}/.ct{{ ctid }}-write-test; touch "$f" && rm "$f" && echo RW-OK'
+      register: ct_write
+      changed_when: false
+      failed_when: false
+      when: ct_findmnt.rc == 0
+
+    - name: Report write test
+      ansible.builtin.debug:
+        msg: >-
+          {{ 'RW-OK from CT ' ~ ctid if (ct_write.stdout | default('')) is search('RW-OK')
+             else 'CT ' ~ ctid ~ ' cannot write (uid ' ~ ct_uid_offset ~ ' mapping). On the fileserver run:'
+                  ~ ' setfacl -R -m u:' ~ ct_uid_offset ~ ':rwX,d:u:' ~ ct_uid_offset ~ ':rwX ' ~ fileserver_acl_path
+                  ~ '  (or re-run with -e fileserver_acl_grant=true). Do not chown.' }}
+      when: ct_findmnt.rc == 0
