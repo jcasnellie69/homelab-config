@@ -1,0 +1,10 @@
+D122226 | CHG-REPORTING-CI-002 | fix reporting job publishing permissions | JC | github-actions
+
+Job 157413477717 generated docs but its push failed with HTTP 403.
+Grant contents: write to the reporting job for its existing publish step.
+The original workflow was backed up to /srv/artifacts/hc/reporting.yml.D122226T1731.
+
+Verification:
+- Ruby YAML parsing and assertions confirmed job-scoped contents: write and the existing publish step.
+- bash -n passed for each workflow run step.
+- git diff --check passed.

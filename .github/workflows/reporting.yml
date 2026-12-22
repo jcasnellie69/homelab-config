@@ -1,4 +1,5 @@
 # D112526 | CHG-REPORTING-CI-001 | prepare hosted runner reporting | JC | github-actions
+# D122226 | CHG-REPORTING-CI-002 | allow publishing generated docs | JC | github-actions
 name: Reporting — collect & publish
 
 on:
@@ -9,6 +10,8 @@ on:
 jobs:
   reporting:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Checkout
         uses: actions/checkout@v4
